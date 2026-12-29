@@ -69,8 +69,9 @@
 //! three reviews named; the `public-surface` job is what makes "closed" true rather than "closed
 //! so far".
 //!
-//! **`u32`, by exact member.** Rule 3 is the only rule yielding a narrow type and it justifies
-//! exactly four occurrences, each required to match once.
+//! **`u32`, by exact member.** Only rule 3 (`Location::source`) and the opt-in compact storage
+//! clause for `LineIndex` / `LineIndexBuf` license a narrow type, and each occurrence is required
+//! to match once.
 //!
 //! **The arithmetic.** No saturating call and no `as` cast on the path a position is built by.
 //! Nothing in rustdoc's view can see a function body, so this one has no decider behind it and is
@@ -97,7 +98,8 @@
 //! increment would instead hand back a number indistinguishable from a real one.
 
 use painty::{
-  Ansi16, Color, Line, LineBreak, Location, PathSegment, Position, Region, RegionLine, Source, Span,
+  Ansi16, Color, Line, LineBreak, LineIndex, LineIndexError, Location, PathSegment, Position,
+  Region, RegionLine, Source, Span,
 };
 use syn::{
   Item, Type, Visibility,
@@ -111,7 +113,7 @@ use syn::{
 /// [`the_file_list_is_the_whole_crate`] walks `src/` and checks it. `src/tokora.rs` is here whether
 /// or not its feature is on: `include_str!` reads the disk, not the build, which is what keeps the
 /// adapter under the same censuses as everything else.
-const CRATE: [(&str, &str); 27] = [
+const CRATE: [(&str, &str); 28] = [
   ("src/lib.rs", include_str!("../src/lib.rs")),
   ("src/elide/mod.rs", include_str!("../src/elide/mod.rs")),
   ("src/input.rs", include_str!("../src/input.rs")),
@@ -138,6 +140,10 @@ const CRATE: [(&str, &str); 27] = [
     include_str!("../src/diagnostic/span.rs"),
   ),
   ("src/source/mod.rs", include_str!("../src/source/mod.rs")),
+  (
+    "src/source/index.rs",
+    include_str!("../src/source/index.rs"),
+  ),
   ("src/source/line.rs", include_str!("../src/source/line.rs")),
   (
     "src/source/region.rs",
@@ -193,8 +199,9 @@ const CRATE: [(&str, &str); 27] = [
 ];
 
 /// The files a position is built by.
-const RESOLUTION: [&str; 3] = [
+const RESOLUTION: [&str; 4] = [
   "src/source/mod.rs",
+  "src/source/index.rs",
   "src/source/line.rs",
   "src/source/region.rs",
 ];
@@ -207,16 +214,25 @@ const INTEGERS: [&str; 12] = [
   "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
 ];
 
-/// The four occurrences of `u32` rule 3 licenses, named by the member each belongs to.
+/// The occurrences of `u32` licensed by the width rules, named by the member each belongs to.
+///
+/// Four belong to rule 3 (`Location::source`), and the rest belong to the opt-in compact storage
+/// clause for [`LineIndex`] / `LineIndexBuf`, whose builders refuse texts longer than `u32::MAX`
+/// bytes instead of clamping.
 ///
 /// A member rather than a line of text. Keyed on text, two identical `source: u32,` fields would
 /// both match one entry and the second would never be reported; keyed on the member, they cannot
 /// collide, and the count below makes each entry single-use in both directions.
-const RULE_THREE: [(&str, &str); 4] = [
+const LICENSED_U32: [(&str, &str); 9] = [
   ("src/diagnostic/location.rs", "Location::source"),
   ("src/diagnostic/location.rs", "Location::source()"),
   ("src/diagnostic/location.rs", "Location::new()"),
   ("src/diagnostic/location.rs", "Location::entire()"),
+  ("src/source/index.rs", "LineIndex::starts"),
+  ("src/source/index.rs", "LineIndex::build()"),
+  ("src/source/index.rs", "LineIndex::starts()"),
+  ("src/source/index.rs", "LineIndexBuf::starts"),
+  ("src/source/mod.rs", "Source::indexed_start()"),
 ];
 
 /// A public member painty chooses a width for.
@@ -722,6 +738,9 @@ mod rule {
   pub type Emitted = u8;
   /// Rule 5 — an index or a count of things in memory.
   pub type Count = usize;
+  /// Opt-in compact storage for caller-supplied line-index buffers (`LineIndex`), refusing texts
+  /// longer than `u32::MAX` bytes instead of clamping.
+  pub type CompactOffset = u32;
 }
 
 /// The whole public numeric surface, one ascription per member, every number spelled by its rule.
@@ -743,7 +762,7 @@ mod rule {
 /// regression against all three. `tests/source_borrows.rs` asserts the same property from the side
 /// a caller feels, and does not depend on anybody getting a function-pointer type right.
 fn pin<'a>(_witness: &'a ()) {
-  use rule::{Count, DomainOrdinal, Emitted, ForeignKey, Ordinal};
+  use rule::{CompactOffset, Count, DomainOrdinal, Emitted, ForeignKey, Ordinal};
 
   let _: fn(&Position) -> Ordinal = Position::line;
   let _: fn(&Position) -> Ordinal = Position::column;
@@ -776,6 +795,9 @@ fn pin<'a>(_witness: &'a ()) {
   let _: fn(&Span, Count) -> bool = Span::contains;
   let _: fn(&Position) -> Count = Position::offset;
   let _: fn(&LineBreak) -> Count = LineBreak::byte_len;
+  let _: fn(&str) -> Count = LineIndex::count;
+  let _: fn(&str, &'a mut [CompactOffset]) -> Result<LineIndex<'a>, LineIndexError> =
+    LineIndex::build;
   let _: fn(&Source<'a>) -> Count = Source::len;
   let _: fn(&Source<'a>, Count) -> Line<'a> = Source::line_at;
   let _: fn(&Source<'a>, Count) -> Position = Source::position;
@@ -907,14 +929,14 @@ fn no_ascription_outlives_the_member_it_pins() {
 }
 
 #[test]
-fn u32_appears_only_where_a_foreign_key_round_trips() {
+fn u32_appears_only_where_licensed_by_the_width_rules() {
   let narrows = surface().narrows;
   let mut unlicensed = Vec::new();
-  let mut matched = [0usize; RULE_THREE.len()];
+  let mut matched = [0usize; LICENSED_U32.len()];
 
   for narrow in &narrows {
     let site_file = narrow.site.rsplit_once(':').map_or("", |(file, _)| file);
-    match RULE_THREE
+    match LICENSED_U32
       .iter()
       .position(|&(file, owner)| file == site_file && owner == narrow.owner)
     {
@@ -925,17 +947,16 @@ fn u32_appears_only_where_a_foreign_key_round_trips() {
 
   assert!(
     unlicensed.is_empty(),
-    "a `u32` outside the members rule 3 licenses is a ceiling on something painty computes. Place \
-     the member with the ordered rule in README.md#numeric-widths: only rule 3 — a key painty \
-     never computes, round-tripping through a contract that already spells it `u32` — gives a \
-     narrow type.\n{}",
+    "a `u32` outside the members licensed by README.md#numeric-widths is a ceiling on something \
+     painty computes. Only rule 3 (foreign keys) and the opt-in compact `LineIndex` storage \
+     clause license a narrow type.\n{}",
     unlicensed.join("\n")
   );
 
   // Exactly one each, in both directions. Zero means the exemption has outlived what it licensed
   // and is now an open door; more than one means a second narrow type sheltered under an argument
   // that was made for the first.
-  let miscounted: Vec<_> = RULE_THREE
+  let miscounted: Vec<_> = LICENSED_U32
     .iter()
     .zip(matched)
     .filter(|(_, count)| *count != 1)
@@ -943,7 +964,7 @@ fn u32_appears_only_where_a_foreign_key_round_trips() {
     .collect();
   assert!(
     miscounted.is_empty(),
-    "a rule 3 exemption is not single-use:\n{}",
+    "a licensed u32 exemption is not single-use:\n{}",
     miscounted.join("\n")
   );
 }

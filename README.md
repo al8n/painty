@@ -298,6 +298,12 @@ ordinal, and rule 1 comes first, so it is a `u64`. And nothing on the path a pos
 saturates or casts. A clamped ordinal is indistinguishable from a real one, which is a number that
 lies rather than one that fails.
 
+One opt-in storage format sits beside the five rules: `LineIndex` stores byte offsets in
+caller-supplied `u32` slots to keep a pre-built line table compact in memory. It is a storage
+choice rather than a new kind of number in the model: `LineIndex::build` and `LineIndexBuf::build`
+refuse any text longer than `u32::MAX` bytes with `LineIndexError::TextTooLong`, nothing is ever
+clamped, and `Source::new` imposes no 32-bit limit.
+
 `ci/public_numeric_surface.py`, run by the `public-surface` CI job, decides. It asks rustdoc for the
 resolved public API and looks for primitive integers anywhere in it, so a width behind a type alias,
 a const-generic parameter or a macro expansion is found the same way as one in a return type, and

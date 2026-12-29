@@ -1,5 +1,15 @@
+use core::cell::Cell;
+
 use super::{LineBreak, Source};
 use crate::Span;
+
+std::thread_local! {
+  static BYTES_SCANNED: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn record_scanned(bytes: usize) {
+  BYTES_SCANNED.with(|counter| counter.set(counter.get() + bytes));
+}
 
 /// The line's number, its text, and what ended it.
 fn shape(line: crate::Line<'_>) -> (u64, &str, Option<LineBreak>) {
