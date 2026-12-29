@@ -59,10 +59,13 @@
 #![cfg(all(feature = "html", feature = "terminal"))]
 
 use painty::{
-  Diagnostic, Input, Label, Location, Severity, Source, Span,
+  Diagnostic, Input, Label, LineIndex, LineIndexBuf, Location, Severity, Source, Span,
   html::Html,
   terminal::{Input as TerminalInput, Terminal},
 };
+
+#[path = "common/specimens.rs"]
+mod specimens;
 
 fn as_html(diagnostic: &Diagnostic<'_>, text: &str) -> String {
   let mut out = String::new();
@@ -491,5 +494,121 @@ fn the_two_renderers_say_the_same_labels_in_the_same_order() {
       terminal.find(before) < terminal.find(after),
       "{before:?} should precede {after:?}\n{terminal}"
     );
+  }
+}
+
+/// Renders `diagnostic` against `source` across HTML and all four terminal styles, asserting
+/// byte-for-byte identity between `Source::new(text)` and `Source::with_index(text, idx)`.
+fn assert_renders_match_with_index(diagnostic: &Diagnostic<'_>, text: &str, context: &str) {
+  let owned = LineIndexBuf::build(text).expect("test text fits in u32");
+  let mut storage = vec![0u32; LineIndex::count(text)];
+  let borrowed = LineIndex::build(text, &mut storage).expect("exact buffer fits");
+  assert_eq!(owned.as_index(), borrowed, "{context}");
+
+  let plain_inputs = [Input::new(Source::new(text)).with_origin("input")];
+  let indexed_inputs =
+    [Input::new(Source::with_index(text, owned.as_index())).with_origin("input")];
+
+  let mut html_plain = String::new();
+  let mut html_indexed = String::new();
+  Html::new()
+    .render(diagnostic, &plain_inputs, &mut html_plain)
+    .expect("a String accepts everything");
+  Html::new()
+    .render(diagnostic, &indexed_inputs, &mut html_indexed)
+    .expect("a String accepts everything");
+  assert_eq!(html_indexed, html_plain, "{context}: HTML differs");
+
+  let styles = [
+    ("rustc", Terminal::plain().like_rustc()),
+    ("miette", Terminal::plain().like_miette()),
+    ("ariadne", Terminal::plain().like_ariadne()),
+    ("codespan", Terminal::plain().like_codespan()),
+  ];
+  for (style_name, renderer) in styles {
+    let mut term_plain = String::new();
+    let mut term_indexed = String::new();
+    renderer
+      .render(diagnostic, &plain_inputs, &mut term_plain)
+      .expect("a String accepts everything");
+    renderer
+      .render(diagnostic, &indexed_inputs, &mut term_indexed)
+      .expect("a String accepts everything");
+    assert_eq!(
+      term_indexed, term_plain,
+      "{context}: terminal ({style_name}) differs"
+    );
+  }
+}
+
+#[test]
+fn indexed_rendering_is_identical_over_specimens_and_generated_texts() {
+  for specimen in specimens::SPECIMENS {
+    let diagnostic = (specimen.build)(specimen.text);
+    assert_renders_match_with_index(&diagnostic, specimen.text, specimen.name);
+  }
+
+  // Deterministic xorshift64 over mixed line breaks, multi-byte UTF-8, astral emoji, and
+  // single/multi-line/overlapping/empty/out-of-range spans.
+  struct Rng(u64);
+  impl Rng {
+    fn next(&mut self) -> u64 {
+      let mut s = self.0;
+      s ^= s << 13;
+      s ^= s >> 7;
+      s ^= s << 17;
+      self.0 = s;
+      s
+    }
+    fn below(&mut self, bound: usize) -> usize {
+      usize::try_from(self.next() % bound as u64).expect("remainder fits in usize")
+    }
+  }
+
+  const PIECES: &[&str] = &[
+    "alpha",
+    "beta",
+    "  ",
+    "\t",
+    "\n",
+    "\r\n",
+    "\r",
+    "\n\r",
+    "h\u{e9}llo",
+    "日本",
+    "\u{1f3a8}",
+    "e\u{301}",
+  ];
+  let mut rng = Rng(0x5EED_CAFE_BEEF_0042);
+  let message = "generated diagnostic";
+
+  for case in 0..80 {
+    let piece_count = 1 + rng.below(24);
+    let mut text = String::new();
+    for _ in 0..piece_count {
+      text.push_str(PIECES[rng.below(PIECES.len())]);
+    }
+    let bound = text.len() + 3;
+    let p_a = rng.below(bound);
+    let p_b = rng.below(bound);
+    let s1_a = rng.below(bound);
+    let s1_b = rng.below(bound);
+    let s2_a = rng.below(bound);
+    let s2_b = rng.below(bound);
+    let labels = [
+      Label::new(Location::new(0, Span::new(s1_a, s1_b)), "first secondary"),
+      Label::new(Location::new(0, Span::new(s2_a, s2_b)), "second secondary"),
+    ];
+    let diagnostic = Diagnostic::new(
+      "test::generated",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(p_a, p_b)),
+    )
+    .with_primary_label("primary")
+    .with_labels(&labels)
+    .with_help("check this");
+
+    assert_renders_match_with_index(&diagnostic, &text, &format!("generated case {case}"));
   }
 }

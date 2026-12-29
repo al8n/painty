@@ -23,7 +23,7 @@
 //! only exercises the results, to keep the functions from being dead code that nobody notices has
 //! rotted.
 
-use painty::{Line, Lines, Region, RegionLine, Source, Span};
+use painty::{Line, LineIndex, Lines, Region, RegionLine, Source, Span};
 
 fn text(source: &str) -> &str {
   Source::new(source).text()
@@ -75,6 +75,18 @@ fn nested_line(source: &str) -> Option<Line<'_>> {
     .map(|drawn| drawn.line())
 }
 
+fn indexed_line<'a>(source: &'a str, index: LineIndex<'a>) -> Option<Line<'a>> {
+  Source::with_index(source, index).line(1)
+}
+
+fn indexed_line_at<'a>(source: &'a str, index: LineIndex<'a>) -> Line<'a> {
+  Source::with_index(source, index).line_at(0)
+}
+
+fn indexed_region<'a>(source: &'a str, index: LineIndex<'a>) -> Region<'a> {
+  Source::with_index(source, index).resolve(Span::new(0, 3))
+}
+
 #[test]
 fn every_borrow_outlives_the_source_it_came_through() {
   let owned = String::from("alpha\nbeta\n");
@@ -92,4 +104,13 @@ fn every_borrow_outlives_the_source_it_came_through() {
   );
   assert_eq!(covered_text(&owned), Some("alp"));
   assert_eq!(nested_line(&owned).expect("a drawn line").number(), 1);
+
+  let mut storage = [0u32; 4];
+  let index = LineIndex::build(&owned, &mut storage).expect("buffer fits");
+  assert_eq!(
+    indexed_line(&owned, index).expect("first line").text(),
+    "alpha"
+  );
+  assert_eq!(indexed_line_at(&owned, index).text(), "alpha");
+  assert_eq!(indexed_region(&owned, index).text(), "alp");
 }
