@@ -1,13 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2026-12-30
 
-- The `tokora` adapter reads tokora 0.14, whose label phrases, primary label and help line are
-  borrowed from the diagnostic: `From<tokora::diagnostic::Label<'a>>` for `Label<'a>` replaces
-  `From<tokora::diagnostic::Label>` for `Label<'static>`, and a phrase a diagnostic composed,
-  such as "expected `HashSet<String>`", reaches the view like a literal one. Breaking for a
-  caller with the `tokora` feature on, whose errors must implement tokora 0.14's `Diagnose`,
-  which requires Rust 1.100 (`painty` itself remains on Rust 1.95).
+- **Breaking (`tokora` feature):** The `tokora` adapter requires `tokora` 0.14 (which requires
+  Rust 1.100; `painty` itself remains on Rust 1.95), whose label phrases, primary label, and help
+  line are borrowed from the diagnostic: `From<tokora::diagnostic::Label<'a>>` for `Label<'a>`
+  replaces `From<tokora::diagnostic::Label>` for `Label<'static>`, and a phrase a diagnostic
+  composed, such as "expected `HashSet<String>`", reaches the view like a literal one. Callers
+  with the `tokora` feature enabled must implement `tokora` 0.14's `Diagnose`.
+- Added an opt-in pre-built line index (`LineIndex`, `LineIndexError`, `LineIndexBuf` under
+  `std`, and `Source::with_index`) so repeated diagnostic lookups and renders against the same
+  source text scan once and binary-search line starts instead of rescanning from the top.
 - Updated `unicode-width` to `=0.2.3` and `unicode-segmentation` to `=1.14.0` together on
   Unicode 18.0.0, re-surveying the placement and divergence tables.
 

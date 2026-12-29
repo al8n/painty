@@ -49,7 +49,7 @@ tie how a diagnostic is drawn to the type that carries it. `painty` takes plain 
 
 ```toml
 [dependencies]
-painty = { version = "0.0.0", features = ["terminal", "html"] }
+painty = { version = "0.1.0", features = ["terminal", "html"] }
 ```
 
 ### Describe a diagnostic
@@ -81,6 +81,10 @@ let region = source.resolve(diagnostic.primary().span().unwrap());
 assert_eq!(region.text(), "width");
 assert_eq!((region.start().line(), region.start().column()), (3, 3));
 ```
+
+`Source::new` scans from the start of the text on each lookup; when resolving or rendering many
+diagnostics against the same file, build a `LineIndex` (or `LineIndexBuf` with `std`) once and
+pass it to `Source::with_index` so every lookup binary-searches the line table instead.
 
 ### Render it to a terminal
 
