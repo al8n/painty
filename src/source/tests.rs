@@ -1,6 +1,7 @@
 use core::cell::Cell;
+use core::hash::{Hash, Hasher};
 
-use super::{LineBreak, Source};
+use super::{LineBreak, LineIndex, LineIndexError, Source};
 use crate::Span;
 
 std::thread_local! {
@@ -9,6 +10,14 @@ std::thread_local! {
 
 pub(super) fn record_scanned(bytes: usize) {
   BYTES_SCANNED.with(|counter| counter.set(counter.get() + bytes));
+}
+
+fn reset_scanned() {
+  BYTES_SCANNED.with(|counter| counter.set(0));
+}
+
+fn scanned_bytes() -> usize {
+  BYTES_SCANNED.with(Cell::get)
 }
 
 /// The line's number, its text, and what ended it.
@@ -560,5 +569,484 @@ fn every_line_a_region_draws_is_a_line_it_says_it_draws_on() {
         }
       }
     }
+  }
+}
+
+/// A minimal deterministic `Hasher` available without `std` so `Source`'s `Hash` contract is
+/// tested in `--no-default-features` builds too.
+#[derive(Default)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  fn write(&mut self, bytes: &[u8]) {
+    let mut hash = self.0 ^ 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+      hash ^= u64::from(byte);
+      hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    self.0 = hash;
+  }
+}
+
+fn hash_of<T: Hash>(value: &T) -> u64 {
+  let mut hasher = Fnv::default();
+  value.hash(&mut hasher);
+  hasher.finish()
+}
+
+#[test]
+fn line_index_count_and_build_handle_all_breaks_and_errors() {
+  let cases = [
+    ("", 1),
+    ("single line", 1),
+    ("one\ntwo", 2),
+    ("one\n", 2),
+    ("\n", 2),
+    ("\r\n", 2),
+    ("\r", 2),
+    ("\n\r", 3),
+    ("\r\r", 3),
+    ("lf\ncrlf\r\ncr\rlast", 4),
+    ("lf\ncrlf\r\ncr\rlast\r\n", 5),
+    ("héllo\n日本\r\n🎨\r", 4),
+  ];
+
+  for (text, expected_count) in cases {
+    assert_eq!(LineIndex::count(text), expected_count, "{text:?}");
+    assert_eq!(
+      LineIndex::build(text, &mut []),
+      Err(LineIndexError::BufferTooSmall),
+      "{text:?}: empty buffer"
+    );
+
+    if expected_count > 1 {
+      let mut short = std::vec![0u32; expected_count - 1];
+      assert_eq!(
+        LineIndex::build(text, &mut short),
+        Err(LineIndexError::BufferTooSmall),
+        "{text:?}: one slot short"
+      );
+    }
+
+    let mut exact = std::vec![0u32; expected_count];
+    let index = LineIndex::build(text, &mut exact).expect("exact buffer fits");
+
+    // Trailing slots past `count` are ignored and do not inflate `line_count`.
+    let mut oversized = std::vec![u32::MAX; expected_count + 5];
+    let oversized_index = LineIndex::build(text, &mut oversized).expect("oversized buffer fits");
+    assert_eq!(oversized_index, index, "{text:?}: exact vs oversized");
+
+    let unindexed = Source::new(text);
+    let indexed = Source::with_index(text, index);
+    assert_eq!(indexed, unindexed, "{text:?}: equality ignores index");
+    assert_eq!(
+      hash_of(&indexed),
+      hash_of(&unindexed),
+      "{text:?}: hash ignores index"
+    );
+    assert_eq!(indexed.line_count(), unindexed.line_count(), "{text:?}");
+    assert_eq!(indexed.line(0), None, "{text:?}: line 0");
+    assert_eq!(
+      indexed.line(unindexed.line_count() + 1),
+      None,
+      "{text:?}: past last line"
+    );
+    for number in 1..=unindexed.line_count() {
+      assert_eq!(
+        indexed.line(number),
+        unindexed.line(number),
+        "{text:?} line {number}"
+      );
+    }
+  }
+
+  // `check_text_len` accepts up to `u32::MAX` and rejects anything above it.
+  if let Ok(max_u32) = usize::try_from(u32::MAX) {
+    assert_eq!(super::index::check_text_len(max_u32), Ok(()));
+    if let Some(over) = max_u32.checked_add(1) {
+      assert_eq!(
+        super::index::check_text_len(over),
+        Err(LineIndexError::TextTooLong)
+      );
+    }
+  }
+
+  // `Display` and `core::error::Error` work in both `no_std` and `std` builds.
+  let errors: [&dyn core::error::Error; 2] = [
+    &LineIndexError::BufferTooSmall,
+    &LineIndexError::TextTooLong,
+  ];
+  for error in errors {
+    assert!(!std::format!("{error}").is_empty());
+  }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn line_index_buf_matches_borrowed_line_index() {
+  for text in [
+    "",
+    "alpha\nbeta\ngamma\n",
+    "one\r\ntwo\rthree\nfour",
+    "🎨\n日本語\r\né",
+  ] {
+    let owned = super::LineIndexBuf::build(text).expect("short text fits in u32");
+    let mut storage = std::vec![0u32; LineIndex::count(text)];
+    let borrowed = LineIndex::build(text, &mut storage).expect("exact buffer fits");
+    assert_eq!(owned.as_index(), borrowed, "{text:?}");
+    assert_eq!(
+      Source::with_index(text, owned.as_index()),
+      Source::new(text),
+      "{text:?}"
+    );
+  }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn source_with_index_refuses_non_line_starts_in_debug() {
+  // Each pair builds a valid `LineIndex` from `other` and hands it to `Source::with_index(text, ..)`
+  // where an entry in `other`'s index is NOT a line start of `text`.
+  let mismatched: [(&str, &str, &str); 4] = [
+    ("0123456789\nabc", "hi", "offset past end of text"),
+    (
+      "a\nb",
+      "h\u{e9}llo",
+      "offset inside a multi-byte UTF-8 character",
+    ),
+    ("a\nb", "a\r\nb", "offset splitting a CRLF"),
+    ("a\nb", "abcdef", "offset on a char boundary inside a line"),
+  ];
+
+  for (other, text, why) in mismatched {
+    let mut storage = std::vec![0u32; LineIndex::count(other)];
+    let wrong = LineIndex::build(other, &mut storage).expect("index builds");
+    let result = std::panic::catch_unwind(|| {
+      let _ = Source::with_index(text, wrong);
+    });
+    assert!(
+      result.is_err(),
+      "{why}: debug build failed to reject index from {other:?} on {text:?}"
+    );
+  }
+}
+
+/// Exercises every indexed lookup and renderer path against a mismatched index, asserting that
+/// release-mode behavior never panics and always slices on UTF-8 character boundaries.
+fn assert_mismatched_source_is_safe(source: Source<'_>, why: &str) {
+  let text = source.text();
+  let count = source.line_count();
+  assert!(count >= 1, "{why}: line_count must be at least 1");
+
+  let _ = source.line(0);
+  let _ = source.line(count + 1);
+  for number in 1..=count {
+    let line = source.line(number).expect("line in 1..=count exists");
+    let span = line.span();
+    assert!(
+      span.start() <= span.end() && span.end() <= text.len(),
+      "{why}"
+    );
+    assert!(text.is_char_boundary(span.start()), "{why}");
+    assert!(text.is_char_boundary(span.end()), "{why}");
+    assert_eq!(line.text(), &text[span.start()..span.end()], "{why}");
+    let _ = line.column_at(span.start());
+    let _ = line.column_at(span.end());
+  }
+
+  for offset in 0..=text.len() + 2 {
+    let pos = source.position(offset);
+    assert!(
+      pos.offset() <= text.len() && text.is_char_boundary(pos.offset()),
+      "{why}"
+    );
+    let line = source.line_at(offset);
+    assert!(text.is_char_boundary(line.span().start()), "{why}");
+    assert!(text.is_char_boundary(line.span().end()), "{why}");
+    let region = source.resolve(Span::new(offset, offset.saturating_add(3)));
+    let _ = region.text();
+    for drawn in region.lines() {
+      let _ = drawn.covered_text();
+      let _ = drawn.columns();
+    }
+  }
+
+  #[cfg(feature = "terminal")]
+  {
+    let message = "mismatched index";
+    let diagnostic = crate::Diagnostic::new(
+      "test::mismatched",
+      crate::Severity::Error,
+      &message,
+      crate::Location::new(0, Span::new(0, text.len().min(4))),
+    )
+    .with_primary_label("here");
+    let mut out = std::string::String::new();
+    crate::terminal::Terminal::plain()
+      .render(&diagnostic, &[crate::Input::new(source)], &mut out)
+      .expect("a String accepts everything");
+    #[cfg(feature = "svg")]
+    {
+      let mut svg = std::string::String::new();
+      crate::terminal::Terminal::plain()
+        .render_svg(&diagnostic, &[crate::Input::new(source)], &mut svg)
+        .expect("a String accepts everything");
+    }
+  }
+
+  #[cfg(feature = "html")]
+  {
+    let message = "mismatched index";
+    let diagnostic = crate::Diagnostic::new(
+      "test::mismatched",
+      crate::Severity::Error,
+      &message,
+      crate::Location::new(0, Span::new(0, text.len().min(4))),
+    )
+    .with_primary_label("here");
+    let mut html = std::string::String::new();
+    crate::html::Html::new()
+      .render(&diagnostic, &[crate::Input::new(source)], &mut html)
+      .expect("a String accepts everything");
+  }
+}
+
+#[test]
+fn wrong_index_never_panics_or_splits_utf8_on_lookup_or_render() {
+  let cases: [(&str, &str, &str); 7] = [
+    ("0123456789\nabc\ndef", "hi", "many offsets past end"),
+    ("a\nb\nc", "h\u{e9}llo", "offset mid 2-byte UTF-8"),
+    ("ab\ncd", "\u{1f3a8}", "offset mid 4-byte astral emoji"),
+    ("a\nb", "a\r\nb", "offset splitting CRLF"),
+    ("a\nb", "abcdef", "offset inside line"),
+    ("abcdef", "a\nb\nc", "shorter index omitting breaks"),
+    ("a\nb\nc\nd", "", "non-empty index on empty text"),
+  ];
+
+  for (other, text, why) in cases {
+    let mut storage = std::vec![0u32; LineIndex::count(other)];
+    let wrong = LineIndex::build(other, &mut storage).expect("index builds");
+
+    // In release builds, exercise `Source::with_index` directly; in debug builds, bypass only the
+    // constructor's `debug_assert!` so release safety is still verified on every `cargo test` run.
+    #[cfg(not(debug_assertions))]
+    let source = Source::with_index(text, wrong);
+    #[cfg(debug_assertions)]
+    let source = Source {
+      text,
+      index: Some(wrong),
+    };
+
+    assert_mismatched_source_is_safe(source, why);
+  }
+}
+
+#[cfg(feature = "terminal")]
+#[test]
+fn indexed_walk_and_line_after_match_unindexed_resolve() {
+  for (text, why) in WALKED {
+    let mut storage = std::vec![0u32; LineIndex::count(text)];
+    let index = LineIndex::build(text, &mut storage).expect("index builds");
+    let unindexed = Source::new(text);
+    let indexed = Source::with_index(text, index);
+
+    let mut walk = super::Walk::new(indexed);
+    for start in 0..=text.len() {
+      for end in start..=text.len() {
+        let span = Span::new(start, end);
+        let opening = walk.open(span);
+        let region = unindexed.resolve(span);
+        assert_eq!(
+          opening.at(),
+          region.start(),
+          "{text:?} {start}..{end}: {why}"
+        );
+        assert_eq!(
+          Some(opening.line()),
+          region.lines().next(),
+          "{text:?} {start}..{end}: {why}"
+        );
+        assert_eq!(
+          opening.reaches_another_line(),
+          region.is_multiline(),
+          "{text:?} {start}..{end}: {why}"
+        );
+        if opening.reaches_another_line() {
+          assert_eq!(
+            walk.close(&opening),
+            region.lines().last().expect("a region covers a line"),
+            "{text:?} {start}..{end}: {why}"
+          );
+        }
+      }
+    }
+
+    // Descending order too.
+    for offset in (0..=text.len()).rev() {
+      let span = Span::new(offset, text.len());
+      let opening = walk.open(span);
+      let region = unindexed.resolve(span);
+      assert_eq!(
+        opening.at(),
+        region.start(),
+        "{text:?} rev @ {offset}: {why}"
+      );
+      if opening.reaches_another_line() {
+        assert_eq!(
+          walk.close(&opening),
+          region.lines().last().expect("a region covers a line"),
+          "{text:?} rev close @ {offset}: {why}"
+        );
+      }
+    }
+
+    let walked: std::vec::Vec<crate::Line<'_>> = unindexed.lines().collect();
+    for pair in walked.windows(2) {
+      assert_eq!(
+        indexed.line_after(pair[0]),
+        Some(pair[1]),
+        "{text:?}: {why}"
+      );
+    }
+    assert_eq!(
+      indexed.line_after(*walked.last().expect("a source has a line")),
+      None,
+      "{text:?}: after last: {why}"
+    );
+  }
+}
+
+#[test]
+fn a_thousand_diagnostics_read_the_source_in_one_pass() {
+  use std::fmt::Write as _;
+
+  // 4,000 lines (~160 KB) with mixed line endings and multi-byte UTF-8.
+  let mut text = std::string::String::new();
+  let mut spans = std::vec::Vec::new();
+  for line_no in 0..4_000usize {
+    let start = text.len();
+    let ending = match line_no % 3 {
+      0 => "\n",
+      1 => "\r\n",
+      _ => "\r",
+    };
+    let _ = write!(text, "  field_{line_no:04}: Widget /* \u{e9} */{ending}");
+    if line_no % 4 == 3 {
+      // 1,000 spans spread across the entire source, including lines near the end.
+      spans.push(Span::new(start + 2, start + 12));
+    }
+  }
+  assert_eq!(spans.len(), 1_000);
+
+  // Measure the indexed path: ONE pass to build the index, then 1,000 lookups and resolutions.
+  let mut storage = std::vec![0u32; LineIndex::count(&text)];
+  reset_scanned();
+  let index = LineIndex::build(&text, &mut storage).expect("source fits in u32");
+  let indexed = Source::with_index(&text, index);
+  let mut indexed_results = std::vec::Vec::with_capacity(spans.len());
+  for &span in &spans {
+    let pos = indexed.position(span.start());
+    let region = indexed.resolve(span);
+    indexed_results.push((pos, region.span(), region.start(), region.end()));
+  }
+  let indexed_bytes = scanned_bytes();
+
+  // The build pass scanned the whole source once (`>= text.len()`), and the 1,000 lookups touched
+  // only the few bytes on each line rather than rescanning from the top (`< 2 * text.len()`).
+  assert!(
+    indexed_bytes >= text.len(),
+    "counter did not observe the index build pass: {indexed_bytes} < {}",
+    text.len()
+  );
+  assert!(
+    indexed_bytes < text.len() * 2,
+    "indexed path scanned {indexed_bytes} bytes for 1,000 diagnostics on a {}-byte source",
+    text.len()
+  );
+
+  // Compare against the unindexed path on the exact same 1,000 spans: answers match, and unindexed
+  // scans orders of magnitude more bytes (proving the counter discriminates).
+  reset_scanned();
+  let unindexed = Source::new(&text);
+  for (&span, expected) in spans.iter().zip(&indexed_results) {
+    let pos = unindexed.position(span.start());
+    let region = unindexed.resolve(span);
+    assert_eq!(
+      (pos, region.span(), region.start(), region.end()),
+      *expected
+    );
+  }
+  let unindexed_bytes = scanned_bytes();
+  assert!(
+    unindexed_bytes > text.len() * 100,
+    "unindexed baseline scanned only {unindexed_bytes} bytes on a {}-byte source",
+    text.len()
+  );
+
+  // Render 1,000 full diagnostics through `Terminal` and `Html` using the same single-pass index.
+  #[cfg(feature = "terminal")]
+  {
+    reset_scanned();
+    let index = LineIndex::build(&text, &mut storage).expect("source fits in u32");
+    let source = Source::with_index(&text, index);
+    let inputs = [crate::Input::new(source).with_origin("schema.graphql")];
+    let terminal = crate::terminal::Terminal::plain();
+    let message = "undefined type";
+    let mut out = std::string::String::new();
+    for &span in &spans {
+      out.clear();
+      let diagnostic = crate::Diagnostic::new(
+        "test::undefined",
+        crate::Severity::Error,
+        &message,
+        crate::Location::new(0, span),
+      )
+      .with_primary_label("not found");
+      terminal
+        .render(&diagnostic, &inputs, &mut out)
+        .expect("a String accepts everything");
+      assert!(!out.is_empty());
+    }
+    let terminal_bytes = scanned_bytes();
+    assert!(
+      terminal_bytes >= text.len() && terminal_bytes < text.len() * 2,
+      "1,000 terminal renders scanned {terminal_bytes} bytes on a {}-byte source",
+      text.len()
+    );
+  }
+
+  #[cfg(feature = "html")]
+  {
+    reset_scanned();
+    let index = LineIndex::build(&text, &mut storage).expect("source fits in u32");
+    let source = Source::with_index(&text, index);
+    let inputs = [crate::Input::new(source).with_origin("schema.graphql")];
+    let html = crate::html::Html::new();
+    let message = "undefined type";
+    let mut out = std::string::String::new();
+    for &span in &spans {
+      out.clear();
+      let diagnostic = crate::Diagnostic::new(
+        "test::undefined",
+        crate::Severity::Error,
+        &message,
+        crate::Location::new(0, span),
+      )
+      .with_primary_label("not found");
+      html
+        .render(&diagnostic, &inputs, &mut out)
+        .expect("a String accepts everything");
+      assert!(!out.is_empty());
+    }
+    let html_bytes = scanned_bytes();
+    assert!(
+      html_bytes >= text.len() && html_bytes < text.len() * 2,
+      "1,000 HTML renders scanned {html_bytes} bytes on a {}-byte source",
+      text.len()
+    );
   }
 }
