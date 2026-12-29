@@ -3,9 +3,15 @@
 //! Private, and re-exported flat from the crate root. Whatever a reader needs to know is on
 //! [`Source`] and on the types it hands back.
 
+use core::hash::{Hash, Hasher};
+
+mod index;
 mod line;
 mod region;
 
+#[cfg(feature = "std")]
+pub use index::LineIndexBuf;
+pub use index::{LineIndex, LineIndexError};
 pub use line::{Line, LineBreak, Lines};
 pub use region::{Region, RegionLine, RegionLines};
 
@@ -22,6 +28,11 @@ use crate::Span;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn record_scanned(bytes: usize) {
+  tests::record_scanned(bytes);
+}
 
 /// A byte offset with the line and column it lands on.
 ///
@@ -137,6 +148,8 @@ fn advance_to_drawn_end(bytes: &[u8], cursor: Cursor, target: usize) -> Cursor {
 }
 
 fn advance_to(bytes: &[u8], mut cursor: Cursor, target: usize, stop_on_a_break: bool) -> Cursor {
+  #[cfg(test)]
+  let start = cursor.offset;
   let mut index = cursor.offset;
   let mut reached = target;
   while index < target {
@@ -175,8 +188,32 @@ fn advance_to(bytes: &[u8], mut cursor: Cursor, target: usize, stop_on_a_break: 
       }
     }
   }
+  #[cfg(test)]
+  record_scanned(index - start);
   cursor.offset = reached;
   cursor
+}
+
+/// Counts UTF-8 characters in `slice`, returning a 0-based count as `u64`.
+#[inline]
+fn count_chars(slice: &[u8]) -> u64 {
+  #[cfg(test)]
+  record_scanned(slice.len());
+  let mut count = 0u64;
+  for &byte in slice {
+    if !continues_a_character(byte) {
+      count += 1;
+    }
+  }
+  count
+}
+
+#[cfg(debug_assertions)]
+fn is_line_start(text: &str, offset: usize) -> bool {
+  offset == 0
+    || (offset <= text.len()
+      && text.is_char_boundary(offset)
+      && line::break_before(text.as_bytes(), 0, offset).is_some())
 }
 
 /// One input's text, addressed by byte offset.
@@ -211,10 +248,16 @@ fn advance_to(bytes: &[u8], mut cursor: Cursor, target: usize, stop_on_a_break: 
 ///
 /// # Nothing here allocates
 ///
-/// Every type borrows the caller's text and every walk is an iterator. The cost of that choice is
-/// stated rather than hidden: a `Source` holds no line index, so a lookup by offset scans from the
-/// top of the text. Resolving a set of positions in offset order — which
-/// [`Label::order`](crate::Label::order) exists to arrange — keeps the whole set to one pass.
+/// Every type borrows the caller's text and every walk is an iterator. With [`Source::new`], a
+/// `Source` holds no line index, so a lookup by offset scans from the top of the text; resolving a
+/// set of positions in offset order — which [`Label::order`](crate::Label::order) exists to arrange
+/// — keeps the whole set to one pass.
+///
+/// When many diagnostics are resolved or rendered against the same text, pass a pre-built
+/// [`LineIndex`] to [`Source::with_index`]: lookup by offset becomes a binary search and columns
+/// are counted only within their line. The index changes the cost and never an answer — two
+/// `Source` values are equal whenever their texts are equal, whether or not either carries an
+/// index.
 ///
 /// ```
 /// use painty::{Source, Span};
@@ -228,16 +271,82 @@ fn advance_to(bytes: &[u8], mut cursor: Cursor, target: usize, stop_on_a_break: 
 /// assert_eq!(region.text(), "hero");
 /// assert!(!region.is_multiline());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct Source<'a> {
   text: &'a str,
+  index: Option<LineIndex<'a>>,
+}
+
+impl PartialEq for Source<'_> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.text == other.text
+  }
+}
+
+impl Eq for Source<'_> {}
+
+impl Hash for Source<'_> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.text.hash(state);
+  }
 }
 
 impl<'a> Source<'a> {
-  /// Wraps the text of one input.
+  /// Wraps the text of one input without a line index.
   #[inline]
   pub const fn new(text: &'a str) -> Self {
-    Self { text }
+    Self { text, index: None }
+  }
+
+  /// Wraps the text of one input together with a pre-built [`LineIndex`].
+  ///
+  /// The index accelerates [`line_count`](Self::line_count), [`line`](Self::line),
+  /// [`line_at`](Self::line_at), [`position`](Self::position), [`resolve`](Self::resolve), and
+  /// rendering without changing any answer when `index` was built from `text`.
+  ///
+  /// # Passing an index built from a different text
+  ///
+  /// - In **debug builds**, every stored offset is checked when the `Source` is constructed and any
+  ///   offset that is not the beginning of a line in `text` trips a `debug_assert!`.
+  /// - In **release builds**, lookups never panic and every returned slice still lands on a valid
+  ///   UTF-8 character boundary (clamping stored offsets out of any multi-byte character or CRLF),
+  ///   but reported line numbers, line counts, and line boundaries may reflect the mismatched index
+  ///   rather than `text`.
+  pub fn with_index(text: &'a str, index: LineIndex<'a>) -> Self {
+    #[cfg(debug_assertions)]
+    {
+      let starts = index.starts();
+      debug_assert!(
+        !starts.is_empty() && starts[0] == 0,
+        "a line index must start at byte 0"
+      );
+      let mut previous = 0usize;
+      for (slot, &raw) in starts.iter().enumerate() {
+        let valid = usize::try_from(raw)
+          .ok()
+          .filter(|&offset| is_line_start(text, offset));
+        debug_assert!(
+          valid.is_some(),
+          "line index offset {raw} is not the start of a line in this source"
+        );
+        if let Some(offset) = valid {
+          if slot > 0 {
+            debug_assert!(
+              offset > previous,
+              "line index offsets must strictly increase"
+            );
+          }
+          previous = offset;
+        }
+      }
+    }
+
+    Self {
+      text,
+      index: Some(index),
+    }
   }
 
   /// Returns the text.
@@ -269,39 +378,55 @@ impl<'a> Source<'a> {
 
   /// Returns how many lines the text has.
   ///
-  /// Linear in the length of the text. A caller that is about to walk the lines anyway should walk
-  /// them instead of counting first.
+  /// Constant time when constructed with [`Source::with_index`]; linear in the length of the text
+  /// otherwise. A caller without an index that is about to walk the lines anyway should walk them
+  /// instead of counting first.
   ///
   /// Read off the last line's own number rather than counted with [`Iterator::count`], which would
   /// answer a `usize` and need a cast to become the ordinal this reports. There is always a last
   /// line — see [`Lines`].
   #[inline]
   pub fn line_count(&self) -> u64 {
+    if let Some(index) = self.index {
+      return u64::try_from(index.starts().len().max(1)).expect("line count fits in u64");
+    }
     self.lines().last().map_or(1, |line| line.number())
   }
 
   /// Returns line `number`, counting from 1, or `None` past the end.
   ///
-  /// Linear in the offset of that line.
+  /// Constant time with [`Source::with_index`]; linear in the offset of that line otherwise.
   #[inline]
   pub fn line(&self, number: u64) -> Option<Line<'a>> {
+    if let Some(index) = self.index {
+      let slot = usize::try_from(number.checked_sub(1)?).ok()?;
+      if slot >= index.starts().len() {
+        return None;
+      }
+      return Some(self.line_at_slot(index, slot));
+    }
     self.lines().find(|line| line.number() == number)
   }
 
   /// Returns the line `offset` falls on, clamped into the text.
   ///
-  /// Linear in `offset`.
+  /// Logarithmic in the line count with [`Source::with_index`]; linear in `offset` otherwise.
   #[inline]
   pub fn line_at(&self, offset: usize) -> Line<'a> {
-    let cursor = advance(self.text.as_bytes(), Cursor::START, self.floor(offset));
+    let offset = self.floor(offset);
+    if let Some(index) = self.index {
+      let slot = self.slot_for(index, offset);
+      return self.line_at_slot(index, slot);
+    }
+    let cursor = advance(self.text.as_bytes(), Cursor::START, offset);
     line::scan(self.text, cursor.line_start, cursor.line)
   }
 
   /// Returns the line after `line`, or `None` when it ended the text.
   ///
-  /// Linear in the line it returns rather than in the offset it starts at, which is what makes it
-  /// the way to reach a line a renderer is already standing next to: [`line`](Self::line) and
-  /// [`line_at`](Self::line_at) both scan from the top.
+  /// Constant time with [`Source::with_index`]; linear in the line it returns otherwise, which is
+  /// what makes it the way to reach a line a renderer is already standing next to:
+  /// [`line`](Self::line) and [`line_at`](Self::line_at) both scan from the top without an index.
   ///
   /// Agrees with [`Lines`] on the empty line a trailing break leaves behind, because it is the same
   /// scan: `"a\n"` has a second line and this returns it.
@@ -312,6 +437,9 @@ impl<'a> Source<'a> {
   #[cfg(any(feature = "terminal", feature = "html"))]
   pub(crate) fn line_after(&self, line: Line<'a>) -> Option<Line<'a>> {
     let line_break = line.line_break()?;
+    if self.index.is_some() {
+      return self.line(line.number().checked_add(1)?);
+    }
     let start = line.span().end() + line_break.byte_len();
     Some(line::scan(self.text, start, line.number() + 1))
   }
@@ -319,10 +447,16 @@ impl<'a> Source<'a> {
   /// Returns the line and column `offset` lands on.
   ///
   /// Total: an offset past the end of the text answers the end of the text, and an offset inside a
-  /// character answers that character's own position rather than splitting it. Linear in `offset`.
+  /// character answers that character's own position rather than splitting it. With
+  /// [`Source::with_index`], finds the line by binary search and counts the column within that
+  /// line; linear in `offset` otherwise.
   #[inline]
   pub fn position(&self, offset: usize) -> Position {
-    self.position_from(Cursor::START, self.floor(offset)).0
+    let offset = self.floor(offset);
+    if let Some(index) = self.index {
+      return self.indexed_position_and_slot(index, offset).0;
+    }
+    self.position_from(Cursor::START, offset).0
   }
 
   /// Resolves `span` against the text.
@@ -381,9 +515,32 @@ impl<'a> Source<'a> {
     let clamped = self.clamped(span);
     let (start, end) = (clamped.start(), clamped.end());
 
-    let (start_position, cursor) = self.position_from(Cursor::START, start);
-    let first_line_start = cursor.line_start;
-    let (end_position, _) = self.position_from(cursor, end);
+    let (start_position, first_line_start, end_position) = if let Some(index) = self.index {
+      let (start_position, start_slot) = self.indexed_position_and_slot(index, start);
+      let first_line_start = self.indexed_start(index.starts()[start_slot]);
+      let end_position = if end == start {
+        start_position
+      } else if index
+        .starts()
+        .get(start_slot + 1)
+        .is_none_or(|&next| self.indexed_start(next) > end)
+      {
+        let extra = count_chars(&self.text.as_bytes()[start..end]);
+        Position {
+          offset: end,
+          line: start_position.line,
+          column: start_position.column + extra,
+        }
+      } else {
+        self.indexed_position_and_slot(index, end).0
+      };
+      (start_position, first_line_start, end_position)
+    } else {
+      let (start_position, cursor) = self.position_from(Cursor::START, start);
+      let first_line_start = cursor.line_start;
+      let (end_position, _) = self.position_from(cursor, end);
+      (start_position, first_line_start, end_position)
+    };
 
     // A region whose exclusive end sits at column 1 of a later line reaches that line without
     // covering anything on it — the shape a span that swallowed its own trailing newline has. The
@@ -413,6 +570,75 @@ impl<'a> Source<'a> {
   pub(crate) fn clamped(&self, span: Span) -> Span {
     let requested_end = span.end().max(span.start());
     Span::new(self.floor(span.start()), self.ceil(requested_end))
+  }
+
+  /// Converts a stored 32-bit line start to a safe atom-aligned byte offset in `self.text`.
+  ///
+  /// For a matching index this is a no-op (`O(1)`). For a mismatched index in release builds,
+  /// clamping through [`floor`](Self::floor) keeps every slice on a UTF-8 character boundary and
+  /// outside any CRLF.
+  #[inline]
+  fn indexed_start(&self, raw: u32) -> usize {
+    let offset = usize::try_from(raw).unwrap_or(self.text.len());
+    self.floor(offset)
+  }
+
+  /// Binary-searches `index` for the 0-based line slot containing `offset` (already floored).
+  fn slot_for(&self, index: LineIndex<'a>, offset: usize) -> usize {
+    let starts = index.starts();
+    let after = starts.partition_point(|&raw| self.indexed_start(raw) <= offset);
+    if after > 0 { after - 1 } else { 0 }
+  }
+
+  /// Binary-searches `index` for the 0-based line slot a non-empty span ending at `end` closes on.
+  ///
+  /// Stops on the line *before* a break that ends exactly at `end`, matching
+  /// [`advance_to_drawn_end`].
+  #[cfg(any(feature = "terminal", feature = "html"))]
+  fn drawn_end_slot(&self, index: LineIndex<'a>, end: usize) -> usize {
+    let starts = index.starts();
+    let after = starts.partition_point(|&raw| self.indexed_start(raw) < end);
+    if after > 0 { after - 1 } else { 0 }
+  }
+
+  /// Builds the [`Line`] at 0-based `slot` directly from `index` without rescanning the text.
+  fn line_at_slot(&self, index: LineIndex<'a>, slot: usize) -> Line<'a> {
+    let starts = index.starts();
+    let start = self.indexed_start(starts[slot]);
+    let number = u64::try_from(slot).expect("line slot fits in u64") + 1;
+    let bytes = self.text.as_bytes();
+    let (end, line_break) = match starts.get(slot + 1) {
+      Some(&next_raw) => {
+        let next = self.indexed_start(next_raw);
+        if next <= start {
+          (start, None)
+        } else {
+          match line::break_before(bytes, start, next) {
+            Some(found) => (next - found.byte_len(), Some(found)),
+            None => (next, None),
+          }
+        }
+      }
+      None => (self.text.len(), None),
+    };
+    Line::from_parts(number, start, &self.text[start..end], line_break)
+  }
+
+  /// Resolves a floored `offset` via binary search over `index`, counting the column only within
+  /// its line.
+  fn indexed_position_and_slot(&self, index: LineIndex<'a>, offset: usize) -> (Position, usize) {
+    let slot = self.slot_for(index, offset);
+    let line_start = self.indexed_start(index.starts()[slot]);
+    let line = u64::try_from(slot).expect("line slot fits in u64") + 1;
+    let column = 1 + count_chars(&self.text.as_bytes()[line_start..offset]);
+    (
+      Position {
+        offset,
+        line,
+        column,
+      },
+      slot,
+    )
   }
 
   /// Resolves `offset` starting from a cursor already positioned at or before it.
@@ -547,6 +773,10 @@ impl<'a> Walk<'a> {
   /// as given, which is total for any offset inside the text.
   #[cfg(feature = "html")]
   pub(crate) fn opens_on(&mut self, offset: usize) -> Line<'a> {
+    if let Some(index) = self.source.index {
+      let slot = self.source.slot_for(index, offset);
+      return self.source.line_at_slot(index, slot);
+    }
     if offset < self.cursor.offset {
       self.cursor = Cursor::START;
       self.line = None;
@@ -563,6 +793,10 @@ impl<'a> Walk<'a> {
   /// is this plus the clip, which is what keeps the two from being two rules.
   #[cfg(any(feature = "terminal", feature = "html"))]
   pub(crate) fn closes_on(&mut self, end: usize) -> Line<'a> {
+    if let Some(index) = self.source.index {
+      let slot = self.source.drawn_end_slot(index, end);
+      return self.source.line_at_slot(index, slot);
+    }
     if end < self.cursor.offset {
       self.cursor = Cursor::START;
       self.line = None;
@@ -586,14 +820,20 @@ impl<'a> Walk<'a> {
   #[cfg(feature = "terminal")]
   pub(crate) fn open(&mut self, span: Span) -> Opening<'a> {
     let clamped = self.source.clamped(span);
-    if clamped.start() < self.cursor.offset {
-      self.cursor = Cursor::START;
-      self.line = None;
-    }
-
-    let (at, cursor) = self.source.position_from(self.cursor, clamped.start());
-    self.cursor = cursor;
-    let line = self.standing_on(cursor);
+    let (at, line) = if let Some(index) = self.source.index {
+      let (at, slot) = self
+        .source
+        .indexed_position_and_slot(index, clamped.start());
+      (at, self.source.line_at_slot(index, slot))
+    } else {
+      if clamped.start() < self.cursor.offset {
+        self.cursor = Cursor::START;
+        self.line = None;
+      }
+      let (at, cursor) = self.source.position_from(self.cursor, clamped.start());
+      self.cursor = cursor;
+      (at, self.standing_on(cursor))
+    };
     // What `Region::is_multiline` says, decided from the first line alone so that a renderer can
     // ask before paying for the walk to the far end. A span reaching only as far as the break that
     // ended this line has nothing of itself to draw on the next one, which is the same rule

@@ -71,6 +71,8 @@ EXPECTED = {
     "Line::column_at": ["u64", "usize"],
     "Line::number": ["u64"],
     "LineBreak::byte_len": ["usize"],
+    "LineIndex::build": ["u32"],
+    "LineIndex::count": ["usize"],
     "Location::entire": ["u32"],
     "Location::new": ["u32"],
     "Location::source": ["u32"],
