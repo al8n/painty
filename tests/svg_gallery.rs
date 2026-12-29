@@ -17,7 +17,7 @@
 
 #![cfg(feature = "svg")]
 
-use painty::terminal::Terminal;
+use painty::{Input, LineIndex, LineIndexBuf, Source, terminal::Terminal};
 
 #[path = "common/specimens.rs"]
 mod specimens;
@@ -95,6 +95,36 @@ fn every_placed_cell_sits_on_the_grid() {
     assert!(
       placed > 0,
       "{}: no placed cells found, so this assertion checked nothing",
+      specimen.name
+    );
+  }
+}
+
+#[test]
+fn every_specimen_renders_identically_with_a_line_index() {
+  for specimen in specimens::SPECIMENS {
+    let diagnostic = (specimen.build)(specimen.text);
+    let expected = rendered(specimen);
+
+    let owned = LineIndexBuf::build(specimen.text).expect("specimen fits in u32");
+    let mut storage = vec![0u32; LineIndex::count(specimen.text)];
+    let borrowed = LineIndex::build(specimen.text, &mut storage).expect("exact buffer fits");
+    assert_eq!(owned.as_index(), borrowed, "{}", specimen.name);
+
+    let mut indexed_svg = String::new();
+    Terminal::plain()
+      .render_svg(
+        &diagnostic,
+        &[Input::new(Source::with_index(
+          specimen.text,
+          owned.as_index(),
+        ))],
+        &mut indexed_svg,
+      )
+      .expect("a String accepts everything");
+    assert_eq!(
+      indexed_svg, expected,
+      "{}: SVG differs with index",
       specimen.name
     );
   }

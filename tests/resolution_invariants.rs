@@ -21,7 +21,7 @@
 //! own source is a bug report nobody can act on, and this suite has no dependency to shrink a
 //! counterexample with — so the counterexample has to be the same one every run.
 
-use painty::{Label, Location, Source, Span};
+use painty::{Label, LineIndex, Location, Source, Span};
 
 /// xorshift64. Small, deterministic, and enough to shuffle a corpus.
 struct Rng(u64);
@@ -443,5 +443,56 @@ fn ordering_is_a_permutation_that_a_forward_walk_can_follow() {
       again
     };
     assert_eq!(labels, stable, "ordering is not idempotent");
+  }
+}
+
+#[test]
+fn indexed_source_matches_unindexed_over_generated_sources() {
+  let mut rng = Rng(0x5EED_1234_ABCD_0005);
+  for _ in 0..400 {
+    let text = generate(&mut rng);
+    let mut storage = vec![0u32; LineIndex::count(&text)];
+    let index = LineIndex::build(&text, &mut storage).expect("generated source fits in u32");
+    let unindexed = Source::new(&text);
+    let indexed = Source::with_index(&text, index);
+
+    assert_eq!(indexed, unindexed, "{text:?}");
+    assert_eq!(indexed.line_count(), unindexed.line_count(), "{text:?}");
+    assert_eq!(indexed.line(0), None, "{text:?}");
+    assert_eq!(indexed.line(unindexed.line_count() + 1), None, "{text:?}");
+    for number in 1..=unindexed.line_count() {
+      assert_eq!(
+        indexed.line(number),
+        unindexed.line(number),
+        "{text:?}: line {number}"
+      );
+    }
+
+    for offset in 0..=text.len() + 2 {
+      assert_eq!(
+        indexed.position(offset),
+        unindexed.position(offset),
+        "{text:?}: position @ {offset}"
+      );
+      assert_eq!(
+        indexed.line_at(offset),
+        unindexed.line_at(offset),
+        "{text:?}: line_at @ {offset}"
+      );
+    }
+
+    let bound = text.len() + 3;
+    for _ in 0..16 {
+      let a = rng.below(bound);
+      let b = rng.below(bound);
+      let span = Span::new(a, b);
+      let got = indexed.resolve(span);
+      let want = unindexed.resolve(span);
+      assert_eq!(got, want, "{text:?}: resolve {span:?}");
+      assert_eq!(got.text(), want.text(), "{text:?}: text {span:?}");
+      let got_lines: Vec<_> = got.lines().collect();
+      let want_lines: Vec<_> = want.lines().collect();
+      assert_eq!(got_lines, want_lines, "{text:?}: lines {span:?}");
+    }
   }
 }
