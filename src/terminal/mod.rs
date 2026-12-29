@@ -14,8 +14,11 @@ mod rustc;
 mod svg;
 mod width;
 
-pub use detect::{CapturedEnvironment, ColorCapability, ColorChoice, Environment};
-pub use render::Terminal;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
+pub use detect::CapturedEnvironment;
+pub use detect::{ColorCapability, ColorChoice, Environment};
+pub use render::{Rendered, Scratch, Terminal};
 pub use width::LineCells;
 
 /// Re-exported so that `painty::terminal::Input` keeps resolving. It moved to the crate root when

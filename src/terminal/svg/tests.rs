@@ -1232,16 +1232,17 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
   // `the_svg_capture_refuses_a_message_before_it_allocates_it`, in `tests/writer_discipline.rs`.
   use super::Captured;
 
-  let mut captured = Captured::new(8);
+  let mut buf = String::new();
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abc").expect("three bytes fit under eight");
   fmt::Write::write_str(&mut captured, "defgh").expect("eight bytes are not past eight");
   assert_eq!(
     captured.whole(),
-    Ok(String::from("abcdefgh")),
+    Ok("abcdefgh"),
     "a capture filled to the ceiling did not hand back what it took"
   );
 
-  let mut captured = Captured::new(8);
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abcdefgh").expect("eight bytes are not past eight");
   fmt::Write::write_str(&mut captured, "i").expect_err("nine bytes are past eight");
   assert_eq!(
@@ -1252,7 +1253,7 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
 
   // And the refusal is of the WRITE rather than of the byte past the ceiling: a fragment that
   // would cross is not split, because half a message is the truncation this refuses to perform.
-  let mut captured = Captured::new(8);
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abcdefghi").expect_err("nine bytes are past eight");
   assert_eq!(
     captured.whole(),

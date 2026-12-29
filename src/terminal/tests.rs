@@ -1,3 +1,5 @@
+use std::{borrow::ToOwned, format, string::String, vec, vec::Vec};
+
 use super::LineCells;
 use crate::{Source, Span};
 
@@ -3581,4 +3583,52 @@ fn the_elision_turns_over_between_six_lines_and_seven() {
       "a span of {lines} lines draws {drawn} source rows\n{out}"
     );
   }
+}
+
+#[test]
+fn pending_ends_min_heap_drains_in_ascending_order() {
+  let mut heap = super::render::PendingEnds::new();
+  let items = [
+    (40, 2),
+    (10, 5),
+    (10, 1),
+    (25, 0),
+    (10, 3),
+    (5, 9),
+    (40, 1),
+    (17, 4),
+    (1, 0),
+    (99, 7),
+    (17, 2),
+  ];
+  for item in items {
+    heap.try_push(item).expect("push succeeds");
+  }
+  let mut drained = Vec::new();
+  while let Some(next) = heap.pop() {
+    drained.push(next);
+  }
+  let mut expected = items.to_vec();
+  expected.sort();
+  assert_eq!(drained, expected);
+
+  heap.try_push((3, 0)).expect("push succeeds");
+  heap.try_push((1, 2)).expect("push succeeds");
+  heap.clear();
+  assert_eq!(heap.peek(), None);
+  assert_eq!(heap.pop(), None);
+  heap.try_push((7, 1)).expect("push succeeds");
+  heap.try_push((2, 4)).expect("push succeeds");
+  assert_eq!(heap.pop(), Some((2, 4)));
+  assert_eq!(heap.pop(), Some((7, 1)));
+  assert_eq!(heap.pop(), None);
+}
+
+#[test]
+fn scratch_debug_default_and_clear() {
+  let mut scratch = super::Scratch::default();
+  assert!(!format!("{scratch:?}").is_empty());
+  scratch.clear();
+  let fresh = super::Scratch::new();
+  assert!(!format!("{fresh:?}").is_empty());
 }

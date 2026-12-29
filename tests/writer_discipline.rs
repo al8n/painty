@@ -54,8 +54,8 @@
 #![cfg(feature = "terminal")]
 
 use painty::{
-  Diagnostic, Location, Severity, Source, Span, Theme,
-  terminal::{ColorCapability, Input, Terminal},
+  Diagnostic, Label, Location, Severity, Source, Span, Theme,
+  terminal::{ColorCapability, Input, Scratch, Terminal},
 };
 
 /// Bytes this thread has asked the allocator for.
@@ -94,11 +94,6 @@ fn allocated() -> usize {
 ///
 /// The switch is turned off before `body`'s value is inspected, so an assertion that fails inside
 /// the caller can still allocate its own panic message.
-///
-/// Gated with its callers: both are `svg` tests, and CI builds a feature set that omits `svg`
-/// (`--no-default-features --features default,html,model,terminal,tokora`), where an ungated
-/// definition is a `never used` error under `-D warnings`. An `--all-features` run cannot see that.
-#[cfg(feature = "svg")]
 fn denying_above<T>(bytes: usize, body: impl FnOnce() -> T) -> T {
   DENY_ABOVE.with(|deny| deny.set(bytes));
   let outcome = body();
@@ -1360,5 +1355,312 @@ fn the_renderer_adds_a_bounded_number_of_passes_over_the_input() {
   for positions in [1, 8] {
     measure("at the start of the line", 0, positions);
     measure("along the line", 8_000_000 - 10, positions);
+  }
+}
+
+#[test]
+fn reusing_scratch_allocates_zero_bytes() {
+  let first = "alpha {\n  beta();\n  gamma();\n  delta();\n  epsilon();\n  zeta();\n}\n";
+  let second = "one\ntwo\nthree\nfour\n";
+  let message = "overlapping spans across two files";
+  let labels = [
+    Label::new(Location::new(0, Span::new(10, 48)), "inner span"),
+    Label::new(Location::new(0, Span::new(20, 27)), "middle"),
+    Label::new(Location::new(1, Span::new(0, 14)), "second file"),
+    Label::new(Location::new(1, Span::new(4, 7)), "second line"),
+  ];
+  let big = Diagnostic::new(
+    "mylang::scratch::big",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(0, first.len() - 1)),
+  )
+  .with_primary_label("outer bracket")
+  .with_labels(&labels)
+  .with_help("split the block");
+
+  let small_message = "short error";
+  let small = Diagnostic::new(
+    "mylang::scratch::small",
+    Severity::Warning,
+    &small_message,
+    Location::new(0, Span::new(10, 14)),
+  )
+  .with_primary_label("here");
+
+  let inputs = [
+    Input::new(Source::new(first)).with_origin("first.rs"),
+    Input::new(Source::new(second)).with_origin("second.rs"),
+  ];
+
+  let mut scratch = Scratch::new();
+  let mut sink = Accepting::default();
+  let base = Terminal::with_palette(Theme::new())
+    .with_capability(ColorCapability::TrueColor)
+    .with_context_lines(1, 1);
+
+  // Warm up `scratch` on the larger diagnostic.
+  base
+    .render_with(&mut scratch, &big, &inputs, &mut sink)
+    .expect("warm-up render succeeds");
+
+  for terminal in [
+    base.like_rustc(),
+    base.like_miette(),
+    base.like_ariadne(),
+    base.like_codespan(),
+  ] {
+    for diagnostic in [&big, &small] {
+      let before = allocated();
+      terminal
+        .render_with(&mut scratch, diagnostic, &inputs, &mut sink)
+        .expect("reused scratch render succeeds");
+      let spent = allocated() - before;
+      assert_eq!(
+        spent, 0,
+        "reusing Scratch allocated {spent} bytes on an equal-or-smaller diagnostic"
+      );
+    }
+  }
+
+  #[cfg(feature = "svg")]
+  {
+    let mut svg_scratch = Scratch::new();
+    base
+      .render_svg_with(&mut svg_scratch, &big, &inputs, &mut sink)
+      .expect("warm-up SVG render succeeds");
+
+    for terminal in [
+      base.like_rustc(),
+      base.like_miette(),
+      base.like_ariadne(),
+      base.like_codespan(),
+    ] {
+      for diagnostic in [&big, &small] {
+        let before = allocated();
+        terminal
+          .render_svg_with(&mut svg_scratch, diagnostic, &inputs, &mut sink)
+          .expect("reused scratch SVG render succeeds");
+        let spent = allocated() - before;
+        assert_eq!(
+          spent, 0,
+          "reusing Scratch for SVG allocated {spent} bytes on an equal-or-smaller diagnostic"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn refusing_allocation_returns_fmt_error_without_aborting_or_leaving_style_open() {
+  let first: String = (1..=40).map(|n| format!("line_{n:02} value\n")).collect();
+  let second: String = (1..=20).map(|n| format!("other_{n:02} item\n")).collect();
+  let src_first = Source::new(&first);
+  let src_second = Source::new(&second);
+  let mut labels = Vec::new();
+  for n in (2..=36).step_by(2) {
+    let start = src_first.line(n).unwrap().span().start();
+    let end = src_first.line(n + 2).unwrap().span().end();
+    labels.push(Label::new(Location::new(0, Span::new(start, end)), "span"));
+  }
+  for n in 1..=12 {
+    let span = src_second.line(n).unwrap().span();
+    labels.push(Label::new(Location::new(1, span), "other"));
+  }
+  let message = "many labels under memory pressure";
+  let diagnostic = Diagnostic::new(
+    "mylang::oom",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(0, src_first.line(38).unwrap().span().end())),
+  )
+  .with_primary_label("primary")
+  .with_labels(&labels)
+  .with_help("free some memory");
+  let inputs = [
+    Input::new(src_first).with_origin("first.txt"),
+    Input::new(src_second).with_origin("second.txt"),
+  ];
+
+  let colored = Terminal::with_palette(Theme::new()).with_capability(ColorCapability::TrueColor);
+  let styles = [
+    colored.like_rustc(),
+    colored.like_miette(),
+    colored.like_ariadne(),
+    colored.like_codespan(),
+  ];
+
+  // Sweep thresholds from 0 (deny every allocation) up to partial allocations so every internal
+  // buffer's `try_reserve` path is hit, verifying clean `Err(fmt::Error)` with zero bytes written
+  // and no unclosed SGR sequence.
+  for terminal in styles {
+    let mut expected = String::new();
+    terminal
+      .render(&diagnostic, &inputs, &mut expected)
+      .expect("willing allocator renders cleanly");
+
+    let mut out = String::with_capacity(expected.len() + 64);
+
+    for threshold in [0usize, 32, 128, 512, 1024, 2048] {
+      out.clear();
+      let mut fresh_out = String::with_capacity(expected.len() + 64);
+
+      let outcome_fresh = denying_above(threshold, || {
+        terminal.render(&diagnostic, &inputs, &mut fresh_out)
+      });
+      assert!(
+        !ends_styled(&fresh_out),
+        "threshold {threshold}: fresh render left SGR open"
+      );
+      if outcome_fresh.is_err() {
+        assert!(
+          fresh_out.is_empty(),
+          "threshold {threshold}: fresh render wrote {} bytes before failing OOM",
+          fresh_out.len()
+        );
+      }
+
+      // Fresh empty scratch on each threshold so earlier capacity doesn't mask it.
+      let mut scratch = Scratch::new();
+      let outcome_scratch = denying_above(threshold, || {
+        terminal.render_with(&mut scratch, &diagnostic, &inputs, &mut out)
+      });
+      assert!(
+        !ends_styled(&out),
+        "threshold {threshold}: render_with left SGR open"
+      );
+      if threshold == 0 {
+        assert!(
+          outcome_fresh.is_err() && outcome_scratch.is_err(),
+          "threshold 0 must refuse allocation"
+        );
+      }
+      if outcome_scratch.is_err() {
+        assert!(
+          out.is_empty(),
+          "threshold {threshold}: render_with wrote {} bytes before failing OOM",
+          out.len()
+        );
+      }
+
+      // After a refused render, reusing the same scratch with the allocator willing succeeds and
+      // matches a fresh render byte for byte (no stale records left over).
+      out.clear();
+      terminal
+        .render_with(&mut scratch, &diagnostic, &inputs, &mut out)
+        .expect("subsequent render on scratch after OOM succeeds");
+      assert_eq!(out, expected);
+    }
+
+    #[cfg(feature = "svg")]
+    {
+      let mut expected_svg = String::new();
+      terminal
+        .render_svg(&diagnostic, &inputs, &mut expected_svg)
+        .expect("willing allocator renders SVG");
+      let mut svg_out = String::with_capacity(expected_svg.len() + 64);
+      let mut svg_scratch = Scratch::new();
+      let outcome = denying_above(0, || {
+        terminal.render_svg_with(&mut svg_scratch, &diagnostic, &inputs, &mut svg_out)
+      });
+      assert!(outcome.is_err(), "threshold 0 must refuse SVG allocation");
+      assert!(
+        svg_out.is_empty(),
+        "refused SVG wrote {} bytes",
+        svg_out.len()
+      );
+      terminal
+        .render_svg_with(&mut svg_scratch, &diagnostic, &inputs, &mut svg_out)
+        .expect("subsequent SVG render on scratch after OOM succeeds");
+      assert_eq!(svg_out, expected_svg);
+    }
+
+    #[cfg(feature = "std")]
+    {
+      let mut bytes = Vec::with_capacity(expected.len() + 64);
+      let mut io_scratch = Scratch::new();
+      let err = denying_above(0, || {
+        terminal.render_io_with(&mut io_scratch, &diagnostic, &inputs, &mut bytes)
+      })
+      .expect_err("threshold 0 must fail render_io_with");
+      assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+      assert!(bytes.is_empty());
+    }
+  }
+}
+
+#[test]
+fn render_with_matches_render_across_all_styles_and_varied_diagnostics() {
+  let text_a = "fn main() {\n  let x = 1;\n  let y = 2;\n  let z = 3;\n}\n";
+  let text_b = format!("{}TARGET{}\n", "a".repeat(200), "b".repeat(200));
+  let inputs = [
+    Input::new(Source::new(text_a)).with_origin("a.rs"),
+    Input::new(Source::new(&text_b)).with_origin("b.rs"),
+  ];
+  let msg1 = "whole input";
+  let msg2 = "single line";
+  let msg3 = "multi line and far column";
+  let labels3 = [
+    Label::new(Location::new(0, Span::new(14, 38)), "inner"),
+    Label::new(Location::new(1, Span::new(200, 206)), "far"),
+  ];
+  let diagnostics = [
+    Diagnostic::new("d::1", Severity::Advice, &msg1, Location::entire(0)),
+    Diagnostic::new(
+      "d::2",
+      Severity::Warning,
+      &msg2,
+      Location::new(0, Span::new(14, 24)),
+    )
+    .with_primary_label("here"),
+    Diagnostic::new(
+      "d::3",
+      Severity::Error,
+      &msg3,
+      Location::new(0, Span::new(0, text_a.len() - 1)),
+    )
+    .with_primary_label("outer")
+    .with_labels(&labels3)
+    .with_help("fix both"),
+  ];
+
+  let base = Terminal::with_palette(Theme::new())
+    .with_capability(ColorCapability::Ansi256)
+    .with_context_lines(1, 1);
+
+  let mut scratch = Scratch::new();
+  for terminal in [
+    base.like_rustc(),
+    base.like_miette(),
+    base.like_ariadne(),
+    base.like_codespan(),
+  ] {
+    for (idx, diagnostic) in diagnostics.iter().enumerate() {
+      if idx == 1 {
+        scratch.clear();
+      }
+      let mut fresh = String::new();
+      let mut reused = String::new();
+      terminal
+        .render(diagnostic, &inputs, &mut fresh)
+        .expect("fresh render");
+      terminal
+        .render_with(&mut scratch, diagnostic, &inputs, &mut reused)
+        .expect("reused render");
+      assert_eq!(reused, fresh);
+
+      #[cfg(feature = "svg")]
+      {
+        let mut fresh_svg = String::new();
+        let mut reused_svg = String::new();
+        terminal
+          .render_svg(diagnostic, &inputs, &mut fresh_svg)
+          .expect("fresh svg");
+        terminal
+          .render_svg_with(&mut scratch, diagnostic, &inputs, &mut reused_svg)
+          .expect("reused svg");
+        assert_eq!(reused_svg, fresh_svg);
+      }
+    }
   }
 }

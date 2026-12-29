@@ -123,6 +123,7 @@
 mod tests;
 
 use core::fmt;
+use std::string::String;
 
 use super::{paint::Surface, width::measured};
 use crate::{Color, Palette, Role, Severity, Style, escape::Escaped};
@@ -721,8 +722,8 @@ impl fmt::Write for Representable<'_> {
 /// though it were whole. A diagnostic that silently drops the part its author wrote is the failure
 /// this crate exists to prevent, so the refusal is recorded here and read back by
 /// [`whole`](Self::whole) rather than trusted to propagate.
-pub(super) struct Captured {
-  text: String,
+pub(super) struct Captured<'a> {
+  text: &'a mut String,
   /// The most this may ever hold, and — because the growth below is clamped to it — the most it
   /// may ever have reserved.
   ceiling: usize,
@@ -730,25 +731,27 @@ pub(super) struct Captured {
   refused: bool,
 }
 
-impl Captured {
-  pub(super) const fn new(ceiling: usize) -> Self {
+impl<'a> Captured<'a> {
+  pub(super) fn new(text: &'a mut String, ceiling: usize) -> Self {
+    text.clear();
     Self {
-      text: String::new(),
+      text,
       ceiling,
       refused: false,
     }
   }
 
   /// What was captured, or [`fmt::Error`] if any of it was refused.
-  pub(super) fn whole(self) -> Result<String, fmt::Error> {
+  pub(super) fn whole(self) -> Result<&'a str, fmt::Error> {
     if self.refused {
+      self.text.clear();
       return Err(fmt::Error);
     }
-    Ok(self.text)
+    Ok(self.text.as_str())
   }
 }
 
-impl fmt::Write for Captured {
+impl fmt::Write for Captured<'_> {
   fn write_str(&mut self, text: &str) -> fmt::Result {
     // Before the append and not after it — see the type's documentation.
     if text.len() > self.ceiling - self.text.len() {
