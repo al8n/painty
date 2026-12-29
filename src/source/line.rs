@@ -56,22 +56,58 @@ pub(super) fn break_at(bytes: &[u8], index: usize) -> Option<LineBreak> {
   }
 }
 
-/// Reads the line that begins at `start`, which must be a line start.
-pub(super) fn scan(source: &str, start: usize, number: u64) -> Line<'_> {
-  let bytes = source.as_bytes();
+/// Finds the next line break at or after `start` in `bytes`.
+///
+/// Returns `(end_of_content, Some(line_break))` when a break is found, or `(bytes.len(), None)`
+/// for the last line when the text ends without a trailing break.
+///
+/// Shared by [`scan`], [`LineIndex::count`](super::LineIndex::count),
+/// [`LineIndex::build`](super::LineIndex::build), and owned index construction so indexed and
+/// unindexed resolution agree on all three line-break spellings.
+pub(super) fn find_end(bytes: &[u8], start: usize) -> (usize, Option<LineBreak>) {
   let mut index = start;
-  let line_break = loop {
+  loop {
     match break_at(bytes, index) {
-      Some(found) => break Some(found),
-      None if index >= bytes.len() => break None,
+      Some(found) => {
+        #[cfg(test)]
+        super::record_scanned(index - start + found.byte_len());
+        return (index, Some(found));
+      }
+      None if index >= bytes.len() => {
+        #[cfg(test)]
+        super::record_scanned(index - start);
+        return (bytes.len(), None);
+      }
       None => index += 1,
     }
-  };
+  }
+}
+
+/// Returns the line break that ends immediately at `next` (within `start..next`), if any.
+///
+/// Delegates every spelling check to [`break_at`] so all three line-break rules stay in one place.
+#[inline]
+pub(super) fn break_before(bytes: &[u8], start: usize, next: usize) -> Option<LineBreak> {
+  if next > bytes.len() || next <= start {
+    return None;
+  }
+  if next >= start + 2 && matches!(break_at(bytes, next - 2), Some(LineBreak::CrLf)) {
+    return Some(LineBreak::CrLf);
+  }
+  match break_at(bytes, next - 1) {
+    Some(found @ (LineBreak::Lf | LineBreak::Cr)) => Some(found),
+    _ => None,
+  }
+}
+
+/// Reads the line that begins at `start`, which must be a line start.
+pub(super) fn scan(source: &str, start: usize, number: u64) -> Line<'_> {
+  let (end, line_break) = find_end(source.as_bytes(), start);
 
   Line {
     number,
     start,
-    text: &source[start..index],
+    text: &source[start..end],
     line_break,
   }
 }
@@ -90,6 +126,21 @@ pub struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
+  #[inline]
+  pub(super) const fn from_parts(
+    number: u64,
+    start: usize,
+    text: &'a str,
+    line_break: Option<LineBreak>,
+  ) -> Self {
+    Self {
+      number,
+      start,
+      text,
+      line_break,
+    }
+  }
+
   /// Returns the 1-based line number.
   #[inline]
   pub const fn number(&self) -> u64 {
