@@ -216,6 +216,22 @@ fn is_line_start(text: &str, offset: usize) -> bool {
       && line::break_before(text.as_bytes(), 0, offset).is_some())
 }
 
+#[cfg(debug_assertions)]
+fn count_lines_debug(bytes: &[u8]) -> usize {
+  let mut index = 0;
+  let mut lines = 1usize;
+  while index < bytes.len() {
+    match line::break_at(bytes, index) {
+      Some(found) => {
+        index += found.byte_len();
+        lines += 1;
+      }
+      None => index += 1,
+    }
+  }
+  lines
+}
+
 /// One input's text, addressed by byte offset.
 ///
 /// # Why resolution is a layer and not an implementation detail of a renderer
@@ -308,13 +324,30 @@ impl<'a> Source<'a> {
   ///
   /// # Passing an index built from a different text
   ///
-  /// - In **debug builds**, every stored offset is checked when the `Source` is constructed and any
-  ///   offset that is not the beginning of a line in `text` trips a `debug_assert!`.
-  /// - In **release builds**, lookups never panic and every returned slice still lands on a valid
-  ///   UTF-8 character boundary (clamping stored offsets out of any multi-byte character or CRLF),
-  ///   but reported line numbers, line counts, and line boundaries may reflect the mismatched index
-  ///   rather than `text`.
+  /// [`LineIndex`] records the byte length of the text it was built from, and `with_index` compares
+  /// that length against `text.len()` in every build:
+  ///
+  /// - If the lengths differ, **debug builds** trip a `debug_assert!`, and **release builds**
+  ///   leave the index out so every answer matches [`Source::new`] and only the cost falls back to
+  ///   scanning.
+  /// - If the lengths match, **debug builds** also verify that `text` has the same number of lines
+  ///   and that every stored offset is a line start of `text`, tripping a `debug_assert!`
+  ///   otherwise.
+  /// - In **release builds**, a wrong index of the **same length** can still give wrong lines
+  ///   (wrong line numbers, line counts, or line boundaries), but never panics and never produces a
+  ///   wrong slice (stored offsets are clamped to UTF-8 character boundaries outside any CRLF).
   pub fn with_index(text: &'a str, index: LineIndex<'a>) -> Self {
+    let len_matches = u32::try_from(text.len()).ok() == Some(index.text_len());
+    debug_assert!(
+      len_matches,
+      "line index was built for a {}-byte text, not a {}-byte text",
+      index.text_len(),
+      text.len()
+    );
+    if !len_matches {
+      return Self { text, index: None };
+    }
+
     #[cfg(debug_assertions)]
     {
       let starts = index.starts();
@@ -341,6 +374,13 @@ impl<'a> Source<'a> {
           previous = offset;
         }
       }
+      let expected_lines = count_lines_debug(text.as_bytes());
+      debug_assert_eq!(
+        starts.len(),
+        expected_lines,
+        "line index has {} lines, but this source has {expected_lines}",
+        starts.len()
+      );
     }
 
     Self {

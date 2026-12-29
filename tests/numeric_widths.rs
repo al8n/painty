@@ -223,15 +223,19 @@ const INTEGERS: [&str; 12] = [
 /// A member rather than a line of text. Keyed on text, two identical `source: u32,` fields would
 /// both match one entry and the second would never be reported; keyed on the member, they cannot
 /// collide, and the count below makes each entry single-use in both directions.
-const LICENSED_U32: [(&str, &str); 9] = [
+const LICENSED_U32: [(&str, &str); 13] = [
   ("src/diagnostic/location.rs", "Location::source"),
   ("src/diagnostic/location.rs", "Location::source()"),
   ("src/diagnostic/location.rs", "Location::new()"),
   ("src/diagnostic/location.rs", "Location::entire()"),
+  ("src/source/index.rs", "check_text_len()"),
   ("src/source/index.rs", "LineIndex::starts"),
+  ("src/source/index.rs", "LineIndex::text_len"),
   ("src/source/index.rs", "LineIndex::build()"),
   ("src/source/index.rs", "LineIndex::starts()"),
+  ("src/source/index.rs", "LineIndex::text_len()"),
   ("src/source/index.rs", "LineIndexBuf::starts"),
+  ("src/source/index.rs", "LineIndexBuf::text_len"),
   ("src/source/mod.rs", "Source::indexed_start()"),
 ];
 

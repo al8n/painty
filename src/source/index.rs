@@ -27,12 +27,10 @@ impl fmt::Display for LineIndexError {
 
 impl core::error::Error for LineIndexError {}
 
-/// Checks that `len` fits in a 32-bit offset.
+/// Checks that `len` fits in a 32-bit offset and returns it as `u32`.
 #[inline]
-pub(super) fn check_text_len(len: usize) -> Result<(), LineIndexError> {
-  u32::try_from(len)
-    .map(|_| ())
-    .map_err(|_| LineIndexError::TextTooLong)
+pub(super) fn check_text_len(len: usize) -> Result<u32, LineIndexError> {
+  u32::try_from(len).map_err(|_| LineIndexError::TextTooLong)
 }
 
 /// A borrowed table of the byte offset at which each line of a text begins.
@@ -61,6 +59,7 @@ pub(super) fn check_text_len(len: usize) -> Result<(), LineIndexError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LineIndex<'i> {
   starts: &'i [u32],
+  text_len: u32,
 }
 
 impl<'i> LineIndex<'i> {
@@ -89,7 +88,7 @@ impl<'i> LineIndex<'i> {
   /// - [`LineIndexError::TextTooLong`] if `text.len()` exceeds `u32::MAX` bytes.
   /// - [`LineIndexError::BufferTooSmall`] if `buf` has fewer slots than `text` has lines.
   pub fn build(text: &str, buf: &'i mut [u32]) -> Result<Self, LineIndexError> {
-    check_text_len(text.len())?;
+    let text_len = check_text_len(text.len())?;
     let Some(first) = buf.first_mut() else {
       return Err(LineIndexError::BufferTooSmall);
     };
@@ -109,6 +108,7 @@ impl<'i> LineIndex<'i> {
 
     Ok(Self {
       starts: &buf[..written],
+      text_len,
     })
   }
 
@@ -116,6 +116,12 @@ impl<'i> LineIndex<'i> {
   #[inline]
   pub(super) const fn starts(self) -> &'i [u32] {
     self.starts
+  }
+
+  /// Returns the byte length of the text this index was built from.
+  #[inline]
+  pub(super) const fn text_len(self) -> u32 {
+    self.text_len
   }
 }
 
@@ -141,6 +147,7 @@ impl<'i> LineIndex<'i> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LineIndexBuf {
   starts: std::vec::Vec<u32>,
+  text_len: u32,
 }
 
 #[cfg(feature = "std")]
@@ -151,7 +158,7 @@ impl LineIndexBuf {
   ///
   /// - [`LineIndexError::TextTooLong`] if `text.len()` exceeds `u32::MAX` bytes.
   pub fn build(text: &str) -> Result<Self, LineIndexError> {
-    check_text_len(text.len())?;
+    let text_len = check_text_len(text.len())?;
     let mut starts = std::vec::Vec::new();
     starts.push(0);
 
@@ -162,7 +169,7 @@ impl LineIndexBuf {
       starts.push(u32::try_from(start).map_err(|_| LineIndexError::TextTooLong)?);
     }
 
-    Ok(Self { starts })
+    Ok(Self { starts, text_len })
   }
 
   /// Returns a borrowed [`LineIndex`] over this buffer.
@@ -170,6 +177,7 @@ impl LineIndexBuf {
   pub fn as_index(&self) -> LineIndex<'_> {
     LineIndex {
       starts: &self.starts,
+      text_len: self.text_len,
     }
   }
 }
