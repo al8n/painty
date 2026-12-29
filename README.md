@@ -326,7 +326,7 @@ them: the crate is `no_std` and dependency-free until a caller asks for somethin
 
 `terminal` takes `unicode-width` for display width and `unicode-segmentation` for UAX #29 grapheme
 clusters, because owning a Unicode table means owning a class of alignment bug for no gain. Both are
-pinned exactly, since the two releases carry the same Unicode data (17.0.0) that the placement tests
+pinned exactly, since the two releases carry the same Unicode data (18.0.0) that the placement tests
 were surveyed against, so `terminal` constrains their versions in your dependency graph. `anstyle`
 writes the SGR escape sequences.
 
@@ -362,7 +362,7 @@ can implement them.
 
 So painty promises exact cell alignment on a grapheme-aware terminal, and declines four things:
 
-- agreement with whole-string width: six families differ on Unicode 17 data, each pinned in the
+- agreement with whole-string width: six families differ on Unicode 18 data, each pinned in the
   tests at both values;
 - visual alignment under bidi reordering, since columns are logical;
 - font shaping: underlining half a ligature marks half the span, because those are two addressable

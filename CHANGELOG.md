@@ -8,6 +8,8 @@
   such as "expected `HashSet<String>`", reaches the view like a literal one. Breaking for a
   caller with the `tokora` feature on, whose errors must implement tokora 0.14's `Diagnose`,
   which requires Rust 1.100 (`painty` itself remains on Rust 1.95).
+- Updated `unicode-width` to `=0.2.3` and `unicode-segmentation` to `=1.14.0` together on
+  Unicode 18.0.0, re-surveying the placement and divergence tables.
 
 ## 0.0.0 - 2026-10-30
 
