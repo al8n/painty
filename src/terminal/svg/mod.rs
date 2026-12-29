@@ -643,6 +643,16 @@ impl fmt::Write for Representable<'_> {
   }
 }
 
+/// Why [`Captured`] refused a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureError {
+  /// The formatted message exceeded
+  /// [`Terminal::max_svg_message_bytes`](super::Terminal::max_svg_message_bytes).
+  TooLong,
+  /// The allocator refused memory while growing the capture buffer.
+  OutOfMemory,
+}
+
 /// The caller's message, formatted once and held for the second pass — and refused before it can
 /// be held unbounded.
 ///
@@ -699,36 +709,31 @@ impl fmt::Write for Representable<'_> {
 /// The three compose to: capacity is at most the ceiling, total copying is linear in what was
 /// kept, and neither a message past the ceiling nor an allocator that says no can end the process.
 ///
-/// # One error for two causes, deliberately
+/// # Distinguishing the two refusal causes internally
 ///
-/// A message past the ceiling and an allocation that failed under it both return [`fmt::Error`]
-/// with nothing written to the writer, and they are not distinguished. [`fmt::Error`] carries no
-/// payload, so separating them means changing what
-/// [`Terminal::render_svg`](super::Terminal::render_svg) returns — a decision across the whole
-/// rendering surface rather than a property of this capture.
-///
-/// It is also the honest shape. The two causes have the same contract, the same remedy and the same
-/// discriminator: `out` untouched, nothing rendered, and a shorter message is what makes either one
-/// succeed. What the caller must not conclude is the converse — that a message under the ceiling
-/// always renders. The ceiling bounds what this will *attempt*; whether the allocator can serve it
-/// is the machine's answer, and that one arrives as the same `Err` rather than as a crash.
+/// A message past the ceiling records [`CaptureError::TooLong`] and a failed allocation under it
+/// records [`CaptureError::OutOfMemory`], both with nothing written to `out`. On [`fmt::Write`]
+/// entry points ([`Terminal::render_svg`](super::Terminal::render_svg) and
+/// [`Terminal::render_svg_with`](super::Terminal::render_svg_with)) both collapse to
+/// [`fmt::Error`] because [`fmt::Error`] carries no payload. On `std::io::Write` entry points they
+/// map to `std::io::ErrorKind::InvalidInput` and `std::io::ErrorKind::OutOfMemory` respectively.
 ///
 /// # A refusal has to survive a `Display` that ignores it
 ///
-/// [`overflowed`](Self::overflowed) exists because the [`fmt::Error`] this returns is not enough on
-/// its own. A `Display` implementation is free to discard the error its formatter hands back and
-/// return `Ok`, and `core::fmt::write` reports what the `Display` returned — so a caller that
-/// ignores errors would leave this holding a **truncated** message that the render then draws as
-/// though it were whole. A diagnostic that silently drops the part its author wrote is the failure
-/// this crate exists to prevent, so the refusal is recorded here and read back by
-/// [`whole`](Self::whole) rather than trusted to propagate.
+/// `refused` exists because the [`fmt::Error`] returned from [`fmt::Write::write_str`] is not
+/// enough on its own. A `Display` implementation is free to discard the error its formatter hands
+/// back and return `Ok`, and `core::fmt::write` reports what the `Display` returned — so a caller
+/// that ignores errors would leave this holding a **truncated** message that the render then draws
+/// as though it were whole. A diagnostic that silently drops the part its author wrote is the
+/// failure this crate exists to prevent, so the first refusal cause is recorded here and checked by
+/// [`finish`](Self::finish) before trusting `Display`'s return value.
 pub(super) struct Captured<'a> {
   text: &'a mut String,
   /// The most this may ever hold, and — because the growth below is clamped to it — the most it
   /// may ever have reserved.
   ceiling: usize,
-  /// Whether a write was ever refused, for either reason — see the type's documentation.
-  refused: bool,
+  /// The first reason a write was refused, sticky across a `Display` that ignores errors.
+  refused: Option<CaptureError>,
 }
 
 impl<'a> Captured<'a> {
@@ -737,15 +742,41 @@ impl<'a> Captured<'a> {
     Self {
       text,
       ceiling,
-      refused: false,
+      refused: None,
     }
   }
 
-  /// What was captured, or [`fmt::Error`] if any of it was refused.
-  pub(super) fn whole(self) -> Result<&'a str, fmt::Error> {
-    if self.refused {
+  /// Resolves the capture against `formatted`, preferring any sticky refusal over `Display`'s
+  /// return value so a `Display` that ignores write errors cannot slip past the ceiling or OOM.
+  pub(super) fn finish(
+    self,
+    formatted: fmt::Result,
+  ) -> Result<&'a str, super::render::RenderError> {
+    match self.refused {
+      Some(CaptureError::TooLong) => {
+        self.text.clear();
+        Err(super::render::RenderError::MessageTooLarge)
+      }
+      Some(CaptureError::OutOfMemory) => {
+        self.text.clear();
+        Err(super::render::RenderError::OutOfMemory)
+      }
+      None => {
+        if formatted.is_err() {
+          self.text.clear();
+          return Err(super::render::RenderError::Format);
+        }
+        Ok(self.text.as_str())
+      }
+    }
+  }
+
+  /// What was captured, or the sticky refusal reason, for unit tests inspecting `Captured`.
+  #[cfg(test)]
+  pub(super) fn whole(self) -> Result<&'a str, CaptureError> {
+    if let Some(reason) = self.refused {
       self.text.clear();
-      return Err(fmt::Error);
+      return Err(reason);
     }
     Ok(self.text.as_str())
   }
@@ -753,9 +784,13 @@ impl<'a> Captured<'a> {
 
 impl fmt::Write for Captured<'_> {
   fn write_str(&mut self, text: &str) -> fmt::Result {
+    if self.refused.is_some() {
+      return Err(fmt::Error);
+    }
+
     // Before the append and not after it — see the type's documentation.
     if text.len() > self.ceiling - self.text.len() {
-      self.refused = true;
+      self.refused = Some(CaptureError::TooLong);
       return Err(fmt::Error);
     }
 
@@ -777,7 +812,7 @@ impl fmt::Write for Captured<'_> {
         .try_reserve_exact(target - self.text.len())
         .is_err()
       {
-        self.refused = true;
+        self.refused = Some(CaptureError::OutOfMemory);
         return Err(fmt::Error);
       }
     }

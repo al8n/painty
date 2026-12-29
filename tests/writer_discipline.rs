@@ -1585,6 +1585,47 @@ fn refusing_allocation_returns_fmt_error_without_aborting_or_leaving_style_open(
       .expect_err("threshold 0 must fail render_io_with");
       assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
       assert!(bytes.is_empty());
+
+      let err_fresh = denying_above(0, || terminal.render_io(&diagnostic, &inputs, &mut bytes))
+        .expect_err("threshold 0 must fail render_io");
+      assert_eq!(err_fresh.kind(), std::io::ErrorKind::OutOfMemory);
+      assert!(bytes.is_empty());
+    }
+
+    #[cfg(all(feature = "svg", feature = "std"))]
+    {
+      // Plan/Scratch allocation refusal in `render_svg_io` / `render_svg_io_with` -> OutOfMemory.
+      let mut svg_bytes = Vec::with_capacity(1024);
+      let mut svg_io_scratch = Scratch::new();
+      let err = denying_above(0, || {
+        terminal.render_svg_io_with(&mut svg_io_scratch, &diagnostic, &inputs, &mut svg_bytes)
+      })
+      .expect_err("threshold 0 must fail render_svg_io_with");
+      assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+      assert!(svg_bytes.is_empty());
+
+      // `Captured` message allocation refusal (under `max_svg_message_bytes`, over allocator cap)
+      // -> OutOfMemory (not `InvalidInput`), with 0 bytes written.
+      let ceiling =
+        usize::try_from(Terminal::<Theme>::max_svg_message_bytes()).unwrap_or(usize::MAX);
+      let fragment = "x".repeat(4096);
+      let synth = Synthesizing {
+        chunk: &fragment,
+        target: ceiling / 2,
+      };
+      let synth_diag = Diagnostic::new(
+        "mylang::svg_capture_oom",
+        Severity::Error,
+        &synth,
+        Location::new(0, Span::new(0, 4)),
+      );
+      let mut cap_scratch = Scratch::new();
+      let err_cap = denying_above(300_000, || {
+        terminal.render_svg_io_with(&mut cap_scratch, &synth_diag, &inputs, &mut svg_bytes)
+      })
+      .expect_err("capture allocation refusal must fail render_svg_io_with");
+      assert_eq!(err_cap.kind(), std::io::ErrorKind::OutOfMemory);
+      assert!(svg_bytes.is_empty());
     }
   }
 }

@@ -71,12 +71,38 @@ mod terminal_doors {
 
   #[cfg(feature = "std")]
   mod io_tests {
+    use core::fmt;
     use std::io;
 
     use painty::{
       Diagnostic, Input, Location, Severity, Source, Span, Theme,
       terminal::{ColorCapability, Scratch, Terminal},
     };
+
+    struct BrokenDisplay;
+    impl fmt::Display for BrokenDisplay {
+      fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Err(fmt::Error)
+      }
+    }
+
+    #[cfg(feature = "svg")]
+    struct DeafOversizedDisplay {
+      chunk: &'static str,
+      target: usize,
+    }
+
+    #[cfg(feature = "svg")]
+    impl fmt::Display for DeafOversizedDisplay {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut written = 0;
+        while written < self.target {
+          let _ = f.write_str(self.chunk);
+          written += self.chunk.len();
+        }
+        Ok(())
+      }
+    }
 
     struct FailingWriter {
       limit: usize,
@@ -162,6 +188,25 @@ mod terminal_doors {
         assert_eq!(err2.kind(), kind);
         assert_eq!(err2.to_string(), msg);
       }
+
+      // A failing caller `Display` maps to `ErrorKind::Other`, not `OutOfMemory`.
+      let bad = Diagnostic::new(
+        "test::io_bad_display",
+        Severity::Error,
+        &BrokenDisplay,
+        Location::new(0, Span::new(8, 9)),
+      );
+      let mut out_bad = Vec::new();
+      let err = terminal
+        .render_io(&bad, &inputs, &mut out_bad)
+        .expect_err("failing Display must error");
+      assert_eq!(err.kind(), io::ErrorKind::Other);
+
+      let mut out_bad_with = Vec::new();
+      let err_with = terminal
+        .render_io_with(&mut scratch, &bad, &inputs, &mut out_bad_with)
+        .expect_err("failing Display must error");
+      assert_eq!(err_with.kind(), io::ErrorKind::Other);
     }
 
     #[cfg(feature = "svg")]
@@ -205,11 +250,32 @@ mod terminal_doors {
       assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
       assert_eq!(err.to_string(), "svg pipe closed");
 
-      // Non-I/O refusal (message over ceiling) maps to `OutOfMemory` with 0 bytes written.
+      // A failing caller `Display` maps to `ErrorKind::Other` with 0 bytes written.
+      let bad = Diagnostic::new(
+        "test::svg_bad_display",
+        Severity::Error,
+        &BrokenDisplay,
+        Location::new(0, Span::new(0, 3)),
+      );
+      let mut bad_out = Vec::new();
+      let err = terminal
+        .render_svg_io(&bad, &inputs, &mut bad_out)
+        .expect_err("failing Display must fail");
+      assert_eq!(err.kind(), io::ErrorKind::Other);
+      assert!(bad_out.is_empty());
+
+      let mut bad_out_with = Vec::new();
+      let err_with = terminal
+        .render_svg_io_with(&mut scratch, &bad, &inputs, &mut bad_out_with)
+        .expect_err("failing Display must fail");
+      assert_eq!(err_with.kind(), io::ErrorKind::Other);
+      assert!(bad_out_with.is_empty());
+
+      // Message over `max_svg_message_bytes` maps to `InvalidInput` with 0 bytes written.
       let ceiling = usize::try_from(Terminal::<Theme>::max_svg_message_bytes()).unwrap();
       let huge = "x".repeat(ceiling + 1);
       let huge_diag = Diagnostic::new(
-        "test::svg_oom",
+        "test::svg_too_large",
         Severity::Error,
         &huge,
         Location::new(0, Span::new(0, 3)),
@@ -218,8 +284,34 @@ mod terminal_doors {
       let err = terminal
         .render_svg_io(&huge_diag, &inputs, &mut untouched)
         .expect_err("oversized SVG message must fail");
-      assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+      assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
       assert!(untouched.is_empty());
+
+      let mut untouched_with = Vec::new();
+      let err_with = terminal
+        .render_svg_io_with(&mut scratch, &huge_diag, &inputs, &mut untouched_with)
+        .expect_err("oversized SVG message must fail");
+      assert_eq!(err_with.kind(), io::ErrorKind::InvalidInput);
+      assert!(untouched_with.is_empty());
+
+      // Even a `Display` that ignores write errors and returns `Ok(())` still maps to
+      // `InvalidInput` with 0 bytes written.
+      let deaf = DeafOversizedDisplay {
+        chunk: "xxxxxxxxxxxxxxxx",
+        target: ceiling + 16,
+      };
+      let deaf_diag = Diagnostic::new(
+        "test::svg_deaf_too_large",
+        Severity::Error,
+        &deaf,
+        Location::new(0, Span::new(0, 3)),
+      );
+      let mut deaf_out = Vec::new();
+      let err = terminal
+        .render_svg_io_with(&mut scratch, &deaf_diag, &inputs, &mut deaf_out)
+        .expect_err("deaf oversized Display must fail");
+      assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+      assert!(deaf_out.is_empty());
     }
   }
 }

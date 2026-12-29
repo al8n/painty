@@ -1230,7 +1230,7 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
   // refuse the same write and return the same error, and they differ only in what was allocated on
   // the way. That is measured where allocation can be measured —
   // `the_svg_capture_refuses_a_message_before_it_allocates_it`, in `tests/writer_discipline.rs`.
-  use super::Captured;
+  use super::{CaptureError, Captured};
 
   let mut buf = String::new();
   let mut captured = Captured::new(&mut buf, 8);
@@ -1247,7 +1247,7 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
   fmt::Write::write_str(&mut captured, "i").expect_err("nine bytes are past eight");
   assert_eq!(
     captured.whole(),
-    Err(fmt::Error),
+    Err(CaptureError::TooLong),
     "a capture that refused a write handed back the truncation as a whole message"
   );
 
@@ -1257,7 +1257,7 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
   fmt::Write::write_str(&mut captured, "abcdefghi").expect_err("nine bytes are past eight");
   assert_eq!(
     captured.whole(),
-    Err(fmt::Error),
+    Err(CaptureError::TooLong),
     "an oversized write was partly kept"
   );
 }

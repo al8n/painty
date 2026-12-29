@@ -20,17 +20,17 @@ impl<'a, W: io::Write + ?Sized> IoWriter<'a, W> {
     Self { out, error: None }
   }
 
-  /// Resolves a [`fmt::Result`] into an [`io::Result`], returning the underlying I/O error if the
-  /// writer failed, or a new error of `fallback_kind` if rendering failed without an I/O error
-  /// (for example on allocation refusal or a caller's failing [`fmt::Display`]).
+  /// Resolves a render outcome into an [`io::Result`], returning the underlying I/O error if the
+  /// writer failed, or `io::Error::from(kind)` without heap allocation if rendering failed without
+  /// an I/O error.
   #[inline]
-  pub(crate) fn finish(self, result: fmt::Result, fallback_kind: io::ErrorKind) -> io::Result<()> {
+  pub(crate) fn finish(self, result: Result<(), io::ErrorKind>) -> io::Result<()> {
     match (result, self.error) {
       (Ok(()), None) => Ok(()),
       (_, Some(error)) => Err(error),
       // `io::Error::from(ErrorKind)` stores the kind inline with zero heap allocation, so returning
       // `OutOfMemory` under memory pressure cannot itself fail to allocate and abort.
-      (Err(fmt::Error), None) => Err(io::Error::from(fallback_kind)),
+      (Err(kind), None) => Err(io::Error::from(kind)),
     }
   }
 }

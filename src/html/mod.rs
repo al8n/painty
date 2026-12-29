@@ -255,8 +255,10 @@ impl Html {
     out: &mut impl std::io::Write,
   ) -> std::io::Result<()> {
     let mut writer = crate::io::IoWriter::new(out);
-    let result = self.render(diagnostic, inputs, &mut writer);
-    writer.finish(result, std::io::ErrorKind::Other)
+    let result = self
+      .render(diagnostic, inputs, &mut writer)
+      .map_err(|_| std::io::ErrorKind::Other);
+    writer.finish(result)
   }
 }
 

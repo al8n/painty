@@ -124,6 +124,43 @@ struct BlockRecord {
   connectors: core::ops::Range<usize>,
 }
 
+/// Internal classification of why a terminal or SVG render failed.
+///
+/// Mapped to [`fmt::Error`] on [`fmt::Write`] entry points and to distinct
+/// `std::io::ErrorKind` values on `std::io::Write` entry points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderError {
+  /// The allocator refused memory while growing a plan or capture buffer.
+  OutOfMemory,
+  /// The formatted SVG message exceeded `Terminal::max_svg_message_bytes`.
+  #[cfg(feature = "svg")]
+  MessageTooLarge,
+  /// The writer refused a write or a caller's [`fmt::Display`] returned [`fmt::Error`].
+  Format,
+}
+
+impl RenderError {
+  #[inline]
+  const fn into_fmt(self) -> fmt::Error {
+    match self {
+      Self::OutOfMemory | Self::Format => fmt::Error,
+      #[cfg(feature = "svg")]
+      Self::MessageTooLarge => fmt::Error,
+    }
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  const fn io_kind(self) -> std::io::ErrorKind {
+    match self {
+      Self::OutOfMemory => std::io::ErrorKind::OutOfMemory,
+      #[cfg(feature = "svg")]
+      Self::MessageTooLarge => std::io::ErrorKind::InvalidInput,
+      Self::Format => std::io::ErrorKind::Other,
+    }
+  }
+}
+
 /// Fallible binary min-heap over `(offset, placement_index)` backed by a reusable [`Vec`].
 #[derive(Debug, Default)]
 pub(super) struct PendingEnds(Vec<(usize, usize)>);
@@ -141,7 +178,7 @@ impl PendingEnds {
     self.0.first().copied()
   }
 
-  pub(super) fn try_push(&mut self, item: (usize, usize)) -> fmt::Result {
+  pub(super) fn try_push(&mut self, item: (usize, usize)) -> Result<(), RenderError> {
     try_push(&mut self.0, item)?;
     let mut child = self.0.len() - 1;
     while child > 0 {
@@ -183,34 +220,42 @@ impl PendingEnds {
   }
 }
 
-/// Fallible `Vec::push` returning [`fmt::Error`] instead of aborting on allocation failure.
+/// Fallible `Vec::push` returning [`RenderError::OutOfMemory`] instead of aborting on allocation
+/// failure.
 ///
 /// Allocates exact capacity when growing from empty (keeping one-shot single-label renders small)
 /// and uses amortized growth once capacity is already allocated (preserving O(n) growth across
 /// larger diagnostics).
 #[inline]
-fn try_push<T>(vec: &mut Vec<T>, value: T) -> fmt::Result {
+fn try_push<T>(vec: &mut Vec<T>, value: T) -> Result<(), RenderError> {
   if vec.len() == vec.capacity() {
     if vec.capacity() == 0 {
-      vec.try_reserve_exact(1).map_err(|_| fmt::Error)?;
+      vec
+        .try_reserve_exact(1)
+        .map_err(|_| RenderError::OutOfMemory)?;
     } else {
-      vec.try_reserve(1).map_err(|_| fmt::Error)?;
+      vec.try_reserve(1).map_err(|_| RenderError::OutOfMemory)?;
     }
   }
   vec.push(value);
   Ok(())
 }
 
-/// Fallible reservation mapped to [`fmt::Error`]: exact when empty, amortized when already warm.
+/// Fallible reservation mapped to [`RenderError::OutOfMemory`]: exact when empty, amortized when
+/// already warm.
 #[inline]
-fn try_reserve_for<T>(vec: &mut Vec<T>, additional: usize) -> fmt::Result {
+fn try_reserve_for<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), RenderError> {
   if additional <= vec.capacity() - vec.len() {
     return Ok(());
   }
   if vec.capacity() == 0 {
-    vec.try_reserve_exact(additional).map_err(|_| fmt::Error)
+    vec
+      .try_reserve_exact(additional)
+      .map_err(|_| RenderError::OutOfMemory)
   } else {
-    vec.try_reserve(additional).map_err(|_| fmt::Error)
+    vec
+      .try_reserve(additional)
+      .map_err(|_| RenderError::OutOfMemory)
   }
 }
 
@@ -859,11 +904,11 @@ impl<P: Palette> Terminal<P> {
   ///
   /// That a message under this number renders. It bounds what the capture will *attempt*; whether
   /// the machine can serve the attempt is the allocator's answer, and under memory pressure it may
-  /// be no. That arrives as **the same `Err`, with `out` untouched**, rather than as the process
+  /// be no. On [`render_svg`](Self::render_svg) and [`render_svg_with`](Self::render_svg_with)
+  /// that arrives as the same [`fmt::Error`] with `out` untouched, rather than as the process
   /// aborting — which is what an ordinary `String` would have done, in the middle of reporting a
-  /// failure that had already happened. The two causes are deliberately not distinguished; the
-  /// reasoning is on `Captured`, and the short form is that they have the same contract, the same
-  /// remedy and the same discriminator.
+  /// failure that had already happened. On `std::io::Write` entry points the two causes map to
+  /// `std::io::ErrorKind::InvalidInput` and `std::io::ErrorKind::OutOfMemory`.
   ///
   /// # The number
   ///
@@ -935,6 +980,18 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
+    self
+      .render_with_error(scratch, diagnostic, inputs, out)
+      .map_err(RenderError::into_fmt)
+  }
+
+  fn render_with_error(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl fmt::Write,
+  ) -> Result<(), RenderError> {
     let mut surface = Ansi::new(out);
     self.draw_with(
       &mut scratch.plan,
@@ -986,9 +1043,9 @@ impl<P: Palette> Terminal<P> {
 
   /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`].
   ///
-  /// Preserves the exact [`std::io::Error`] returned by `out`. If rendering fails without an I/O
-  /// error from `out` (such as on allocation refusal), returns an error with
-  /// [`std::io::ErrorKind::OutOfMemory`].
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused, or
+  /// [`std::io::ErrorKind::Other`] if a caller [`fmt::Display`] fails.
   #[cfg(feature = "std")]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
   pub fn render_io(
@@ -1003,9 +1060,9 @@ impl<P: Palette> Terminal<P> {
 
   /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`], reusing `scratch`.
   ///
-  /// Preserves the exact [`std::io::Error`] returned by `out`. If rendering fails without an I/O
-  /// error from `out` (such as on allocation refusal), returns an error with
-  /// [`std::io::ErrorKind::OutOfMemory`].
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused, or
+  /// [`std::io::ErrorKind::Other`] if a caller [`fmt::Display`] fails.
   #[cfg(feature = "std")]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
   pub fn render_io_with(
@@ -1016,16 +1073,19 @@ impl<P: Palette> Terminal<P> {
     out: &mut impl std::io::Write,
   ) -> std::io::Result<()> {
     let mut writer = crate::io::IoWriter::new(out);
-    let result = self.render_with(scratch, diagnostic, inputs, &mut writer);
-    writer.finish(result, std::io::ErrorKind::OutOfMemory)
+    let result = self
+      .render_with_error(scratch, diagnostic, inputs, &mut writer)
+      .map_err(RenderError::io_kind);
+    writer.finish(result)
   }
 
   /// Writes the same SVG image as [`render_svg`](Self::render_svg) into a [`std::io::Write`].
   ///
-  /// Preserves the exact [`std::io::Error`] returned by `out`. If rendering fails without an I/O
-  /// error from `out` (such as on allocation refusal or a message over
-  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes)), returns an error with
-  /// [`std::io::ErrorKind::OutOfMemory`].
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused,
+  /// [`std::io::ErrorKind::InvalidInput`] if the formatted message exceeds
+  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes), or [`std::io::ErrorKind::Other`] if a
+  /// caller [`fmt::Display`] fails.
   #[cfg(all(feature = "svg", feature = "std"))]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "svg", feature = "std"))))]
   pub fn render_svg_io(
@@ -1041,10 +1101,11 @@ impl<P: Palette> Terminal<P> {
   /// Writes the same SVG image as [`render_svg_with`](Self::render_svg_with) into a
   /// [`std::io::Write`], reusing `scratch`.
   ///
-  /// Preserves the exact [`std::io::Error`] returned by `out`. If rendering fails without an I/O
-  /// error from `out` (such as on allocation refusal or a message over
-  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes)), returns an error with
-  /// [`std::io::ErrorKind::OutOfMemory`].
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused,
+  /// [`std::io::ErrorKind::InvalidInput`] if the formatted message exceeds
+  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes), or [`std::io::ErrorKind::Other`] if a
+  /// caller [`fmt::Display`] fails.
   #[cfg(all(feature = "svg", feature = "std"))]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "svg", feature = "std"))))]
   pub fn render_svg_io_with(
@@ -1055,8 +1116,10 @@ impl<P: Palette> Terminal<P> {
     out: &mut impl std::io::Write,
   ) -> std::io::Result<()> {
     let mut writer = crate::io::IoWriter::new(out);
-    let result = self.render_svg_with(scratch, diagnostic, inputs, &mut writer);
-    writer.finish(result, std::io::ErrorKind::OutOfMemory)
+    let result = self
+      .render_svg_with_error(scratch, diagnostic, inputs, &mut writer)
+      .map_err(RenderError::io_kind);
+    writer.finish(result)
   }
 
   /// Writes the same render as [`render`](Self::render), as an SVG image of a terminal.
@@ -1202,6 +1265,19 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
+    self
+      .render_svg_with_error(scratch, diagnostic, inputs, out)
+      .map_err(RenderError::into_fmt)
+  }
+
+  #[cfg(feature = "svg")]
+  fn render_svg_with_error(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl fmt::Write,
+  ) -> Result<(), RenderError> {
     use super::svg::{Captured, Document, Extent, Verbatim, close_document, open_document};
 
     let Scratch { plan, svg_message } = scratch;
@@ -1211,8 +1287,8 @@ impl<P: Palette> Terminal<P> {
     // `max_svg_message_bytes` and fallible reservation.
     let ceiling = usize::try_from(Self::max_svg_message_bytes()).unwrap_or(usize::MAX);
     let mut captured = Captured::new(svg_message, ceiling);
-    fmt::Write::write_fmt(&mut captured, format_args!("{}", diagnostic.message()))?;
-    let message = captured.whole()?;
+    let formatted = fmt::Write::write_fmt(&mut captured, format_args!("{}", diagnostic.message()));
+    let message = captured.finish(formatted)?;
     let verbatim = Verbatim(message);
     let diagnostic = &diagnostic.saying(&verbatim);
 
@@ -1228,28 +1304,32 @@ impl<P: Palette> Terminal<P> {
     )?;
 
     let mut extent = Extent::new();
-    self.emit(
-      plan,
-      diagnostic,
-      inputs,
-      measure,
-      &mut extent,
-      ColorCapability::TrueColor,
-    )?;
+    self
+      .emit(
+        plan,
+        diagnostic,
+        inputs,
+        measure,
+        &mut extent,
+        ColorCapability::TrueColor,
+      )
+      .map_err(|_| RenderError::Format)?;
     let (cells, rows) = extent.finish();
 
-    open_document(out, cells, rows, &self.palette)?;
+    open_document(out, cells, rows, &self.palette).map_err(|_| RenderError::Format)?;
     let mut document = Document::new(out);
-    self.emit(
-      plan,
-      diagnostic,
-      inputs,
-      measure,
-      &mut document,
-      ColorCapability::TrueColor,
-    )?;
-    document.finish()?;
-    close_document(out)
+    self
+      .emit(
+        plan,
+        diagnostic,
+        inputs,
+        measure,
+        &mut document,
+        ColorCapability::TrueColor,
+      )
+      .map_err(|_| RenderError::Format)?;
+    document.finish().map_err(|_| RenderError::Format)?;
+    close_document(out).map_err(|_| RenderError::Format)
   }
 
   /// One render, onto whatever surface it is given, reusing `plan`.
@@ -1260,7 +1340,7 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     surface: &mut dyn Surface,
     capability: ColorCapability,
-  ) -> fmt::Result {
+  ) -> Result<(), RenderError> {
     let measure = self.measure();
     let style = self.presentation;
     plan.build(
@@ -1271,7 +1351,9 @@ impl<P: Palette> Terminal<P> {
       self.context_before,
       self.context_after,
     )?;
-    self.emit(plan, diagnostic, inputs, measure, surface, capability)
+    self
+      .emit(plan, diagnostic, inputs, measure, surface, capability)
+      .map_err(|_| RenderError::Format)
   }
 
   /// Streams a built [`Plan`] onto `surface` without allocating.
@@ -1428,7 +1510,8 @@ impl Measure {
 /// Lifetime-free internal buffers for building and streaming a render plan.
 ///
 /// All vectors and queues are kept across renders inside [`Scratch`] and grown exclusively via
-/// fallible reservation so allocation refusal returns [`fmt::Error`] instead of aborting.
+/// fallible reservation so allocation refusal returns [`RenderError::OutOfMemory`] instead of
+/// aborting.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
   blocks: Vec<BlockRecord>,
@@ -1483,7 +1566,8 @@ impl Plan {
 
   /// Populates this plan from `diagnostic` and `inputs`, clearing any previous state first.
   ///
-  /// Every internal allocation uses fallible reservation and returns [`fmt::Error`] on refusal.
+  /// Every internal allocation uses fallible reservation and returns [`RenderError::OutOfMemory`]
+  /// on refusal.
   fn build(
     &mut self,
     diagnostic: &Diagnostic<'_>,
@@ -1492,7 +1576,7 @@ impl Plan {
     style: &dyn Presentation,
     context_before: u64,
     context_after: u64,
-  ) -> fmt::Result {
+  ) -> Result<(), RenderError> {
     self.clear();
 
     let total_positions = 1usize.saturating_add(diagnostic.labels().len());
@@ -1502,23 +1586,24 @@ impl Plan {
     const _: () = assert!(crate::Location::entire(u32::MAX).source() == u32::MAX);
     const _: () = assert!(usize::BITS >= u32::BITS);
 
-    let mut push_location = |at: usize, location: crate::Location, primary: bool| -> fmt::Result {
-      let input = location.source() as usize;
-      if inputs.get(input).is_some()
-        && let Some(span) = location.span()
-      {
-        try_push(
-          &mut self.drawable,
-          DrawableRecord {
-            at,
-            input,
-            span,
-            primary,
-          },
-        )?;
-      }
-      Ok(())
-    };
+    let mut push_location =
+      |at: usize, location: crate::Location, primary: bool| -> Result<(), RenderError> {
+        let input = location.source() as usize;
+        if inputs.get(input).is_some()
+          && let Some(span) = location.span()
+        {
+          try_push(
+            &mut self.drawable,
+            DrawableRecord {
+              at,
+              input,
+              span,
+              primary,
+            },
+          )?;
+        }
+        Ok(())
+      };
 
     push_location(0, diagnostic.primary(), true)?;
     for (index, label) in diagnostic.labels().iter().enumerate() {
@@ -1583,7 +1668,7 @@ impl Plan {
     style: &dyn Presentation,
     context_before: u64,
     context_after: u64,
-  ) -> fmt::Result {
+  ) -> Result<(), RenderError> {
     if range.is_empty() {
       return Ok(());
     }
@@ -1955,7 +2040,12 @@ impl Plan {
   }
 
   /// Adds one drawn line, taking whatever marks belong to it.
-  fn take_line(&mut self, line: LineRecord, cursor: &mut usize, after: Option<u64>) -> fmt::Result {
+  fn take_line(
+    &mut self,
+    line: LineRecord,
+    cursor: &mut usize,
+    after: Option<u64>,
+  ) -> Result<(), RenderError> {
     let from = *cursor;
     while self
       .marks
