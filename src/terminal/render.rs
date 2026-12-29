@@ -271,6 +271,9 @@ pub struct Terminal<P> {
   palette: P,
   capability: ColorCapability,
   tab_width: u64,
+  width: u64,
+  context_before: u64,
+  context_after: u64,
   /// How the rows are drawn — see [`like_rustc`](Self::like_rustc).
   ///
   /// A value rather than a type parameter on `Terminal`, and a `&'static dyn` rather than an
@@ -318,6 +321,9 @@ impl Terminal<Theme> {
       palette: Theme::new(),
       capability: ColorCapability::None,
       tab_width: LineCells::default_tab_width(),
+      width: Self::default_width(),
+      context_before: 0,
+      context_after: 0,
       presentation: &Rustc,
     }
   }
@@ -331,6 +337,9 @@ impl<P: Palette> Terminal<P> {
       palette,
       capability: ColorCapability::None,
       tab_width: LineCells::default_tab_width(),
+      width: Self::default_width(),
+      context_before: 0,
+      context_after: 0,
       presentation: &Rustc,
     }
   }
@@ -429,6 +438,37 @@ impl<P: Palette> Terminal<P> {
   #[must_use]
   pub fn with_tab_width(mut self, tab_width: u64) -> Self {
     self.tab_width = tab_width;
+    self
+  }
+
+  /// The default excerpt width in display cells when a caller does not call
+  /// [`with_width`](Self::with_width).
+  #[inline]
+  #[must_use]
+  pub const fn default_width() -> u64 {
+    140
+  }
+
+  /// Sets the maximum displayed width of a source excerpt row in cells, including any leading or
+  /// trailing `…`.
+  ///
+  /// Lines that fit within `width` cells are drawn whole from column 1. Longer lines are windowed
+  /// around their marks with `…` wherever characters were omitted. Clamped to
+  /// `1..=`[`max_rendered_width`](Self::max_rendered_width).
+  #[must_use]
+  pub fn with_width(mut self, width: u64) -> Self {
+    self.width = width.clamp(1, Self::max_rendered_width());
+    self
+  }
+
+  /// Sets how many lines of source context to show before and after each marked region.
+  ///
+  /// Defaults to `(0, 0)`. Context stops at line 1 and the end of the input, and a single omitted
+  /// line between two context regions is drawn as that line rather than as an elision row.
+  #[must_use]
+  pub fn with_context_lines(mut self, before: u64, after: u64) -> Self {
+    self.context_before = before;
+    self.context_after = after;
     self
   }
 
@@ -651,7 +691,7 @@ impl<P: Palette> Terminal<P> {
     Measure {
       tab_width: self.tab_width,
       budget: Budget {
-        cells: Self::max_rendered_width(),
+        cells: self.width,
         bytes: Self::max_source_bytes(),
       },
     }
@@ -865,7 +905,14 @@ impl<P: Palette> Terminal<P> {
     // [`Measure`].
     let measure = self.measure();
     let style = self.presentation;
-    let mut plan = Plan::of(diagnostic, inputs, measure, style);
+    let mut plan = Plan::of(
+      diagnostic,
+      inputs,
+      measure,
+      style,
+      self.context_before,
+      self.context_after,
+    );
     let gutter = plan.gutter();
     let mut paint = Painter::new(surface, &self.palette, capability);
 
@@ -974,8 +1021,11 @@ impl<P: Palette> Terminal<P> {
         style.line_field(&mut paint, gutter, number)?;
         style.margin(&mut paint, Frame::new(gutter, block.depth, &margin))?;
         paint.styled_with(Role::SourceText, |shown| {
-          cells.write_expanded_upto(shown, row.drawn_end)?;
-          if row.elided {
+          if row.left_elided {
+            fmt::Write::write_char(shown, '\u{2026}')?;
+          }
+          cells.write_expanded_range(shown, row.drawn_start, row.drawn_end, row.start_column)?;
+          if row.right_elided {
             fmt::Write::write_char(shown, '\u{2026}')?;
           }
           Ok(())
@@ -1070,26 +1120,6 @@ impl Measure {
   pub(super) const fn cells<'a>(&self, line: Line<'a>) -> LineCells<'a> {
     LineCells::new(line, self.tab_width)
   }
-
-  /// Whether the row `line` is drawn as will show the cell `covered` STARTS on.
-  ///
-  /// Asked of the bounded walk that places every mark, rather than of a second notion of what is
-  /// visible. The two budgets are denominated differently on purpose —
-  /// [`max_source_bytes`](Terminal::max_source_bytes) bounds the input and
-  /// [`max_rendered_width`](Terminal::max_rendered_width) bounds the cells — so a question about
-  /// what a reader can SEE has to be put to the one that cuts the row. A guard denominated in bytes
-  /// passes happily on a line of five thousand spaces whose row stops at four thousand and
-  /// ninety-six cells.
-  ///
-  /// It bounds the prefix scan at the one call site as a side effect, which is the whole of what
-  /// the byte test that used to sit there was doing: an opening the row DREW is fewer than
-  /// [`Row::drawn_end`](super::width::Row::drawn_end) bytes into the line, and that is at most [`Budget::bytes`]; an opening on a
-  /// row that was not cut is at most the length of a line that fitted the byte budget entire.
-  fn draws_the_start_of(&self, line: Line<'_>, covered: Span) -> bool {
-    let mut marks = [Mark::new(covered, ())];
-    self.cells(line).place_marks(&mut marks, self.budget);
-    marks[0].starts_in_window()
-  }
 }
 
 /// Everything a render works out before it writes anything.
@@ -1120,6 +1150,8 @@ impl<'a> Plan<'a> {
     inputs: &[Input<'a>],
     measure: Measure,
     style: &dyn Presentation,
+    context_before: u64,
+    context_after: u64,
   ) -> Plan<'a> {
     // Every position the diagnostic names, in the order the caller gave them, and then only those
     // that can be drawn at all: an input the caller did not supply and a position with no span both
@@ -1190,7 +1222,13 @@ impl<'a> Plan<'a> {
       while end < drawable.len() && drawable[end].input == input {
         end += 1;
       }
-      plan.block(&drawable[run..end], measure, style);
+      plan.block(
+        &drawable[run..end],
+        measure,
+        style,
+        context_before,
+        context_after,
+      );
       run = end;
     }
 
@@ -1223,6 +1261,8 @@ impl<'a> Plan<'a> {
     drawable: &[Drawable<'a>],
     measure: Measure,
     style: &dyn Presentation,
+    context_before: u64,
+    context_after: u64,
   ) {
     let Some(leading) = drawable.first() else {
       return;
@@ -1345,59 +1385,6 @@ impl<'a> Plan<'a> {
       }
     }
     anchors.sort_unstable_by_key(Line::number);
-
-    // Whether a multi-line span opens in the MARGIN or with a row of its own. Both facts are
-    // worked out here because one of them needs a measurement of a row that does not exist yet;
-    // which of them matters is the style's, and the styles disagree about both — one reads them,
-    // and three answer without looking.
-    //
-    // `drawn` is the one a reader would not think to ask for, and it is the one whose absence made
-    // this wrong. Suppressing a marker is only a saving if the cell the marker would have gone on
-    // is on the page: a row is cut at `max_rendered_width` CELLS, so an opening five thousand
-    // spaces into a line is out past the `…`, and a style told only that the line is blank would
-    // leave the span with a glyph in the margin and nothing at all pointing into the row. It is
-    // asked of `Measure::draws_the_start_of`, which is the same bounded walk that will place the
-    // mark, and not of a second reckoning of what is visible.
-    //
-    // The other is whether the span begins at the line's first non-blank, and it is stated that way
-    // rather than as "nothing but blanks precedes it" because the second names a SET. A style that
-    // drops the start marker leaves the row to say where the span began, and a row with no marker
-    // on it can name one cell: the first one holding something. Every column of the indentation
-    // satisfies the weaker fact and every one of them decodes to that same cell — so two openings
-    // at two columns of one indented line both compacted and rendered identically. See
-    // `Onset::at_first_nonblank`.
-    //
-    // Both halves ask `char::is_whitespace`, deliberately: a prefix judged blank by one predicate
-    // and a head judged non-blank by another would leave a gap between them wide enough for the
-    // same defect.
-    //
-    // It used to be the last term of a short-circuited `&&` whose previous term was `drawn`, and
-    // that ordering was the only thing bounding it — "is this indentation" is a scan over as many
-    // bytes as a caller cares to indent with. Handing a style a set of FACTS means computing them
-    // all, so the scan carries the geometry walk's own byte budget now, and the head test past it
-    // is one character. It changes nothing observable, because an opening the row drew is inside
-    // that budget by construction; what it changes is that the fact is true on its own rather than
-    // true given another one.
-    for placement in &mut placements {
-      if placement.closing.is_none() {
-        continue;
-      }
-      let line = placement.opening.line().line();
-      let covered = placement.opening.line().covered();
-      let text = line.text();
-      let before = covered.start() - line.span().start();
-      let at_first_nonblank = u64::try_from(before)
-        .is_ok_and(|bytes| bytes <= measure.budget.bytes)
-        && text[..before].chars().all(char::is_whitespace)
-        && text[before..]
-          .chars()
-          .next()
-          .is_some_and(|first| !first.is_whitespace());
-      placement.compact = style.opens_in_margin(Onset::new(
-        measure.draws_the_start_of(line, covered),
-        at_first_nonblank,
-      ));
-    }
     anchors.dedup_by_key(|line| line.number());
 
     // ── What is marked, and on which line ───────────────────────────────────────────────────
@@ -1423,7 +1410,7 @@ impl<'a> Plan<'a> {
           line: placement.first(),
           ends,
           depth: placement.depth,
-          compact: placement.compact,
+          compact: false,
         },
       ));
       if let Some(closing) = placement.closing {
@@ -1436,7 +1423,7 @@ impl<'a> Plan<'a> {
             line: closing.line().number(),
             ends: Ends::Closes,
             depth: placement.depth,
-            compact: placement.compact,
+            compact: false,
           },
         ));
       }
@@ -1445,16 +1432,82 @@ impl<'a> Plan<'a> {
     // so the primary leads whether or not it is the leftmost thing there.
     self.marks[marks_from..].sort_by_key(|mark| (mark.payload().line, mark.payload().at));
 
+    // Map caller order `at` -> placement index in O(k log k) so compact propagation stays
+    // O(k log k) in the label count.
+    let mut by_at: Vec<(usize, usize)> = placements
+      .iter()
+      .enumerate()
+      .map(|(index, placement)| (placement.at, index))
+      .collect();
+    by_at.sort_unstable_by_key(|&(at, _)| at);
+    let placement_of = |at: usize| -> Option<usize> {
+      by_at
+        .binary_search_by_key(&at, |&(key, _)| key)
+        .ok()
+        .map(|slot| by_at[slot].1)
+    };
+
+    // Decide whether each multi-line span opens in the margin against the exact windowed row that
+    // `draw` will produce for its opening line. A left-elided row cannot name its first non-blank
+    // without a marker, so `drawn` is false whenever `row.left_elided` is true or the opening cell
+    // lies outside the window.
+    let mut scan_cursor = marks_from;
+    for &anchor in &anchors {
+      let from = scan_cursor;
+      while self
+        .marks
+        .get(scan_cursor)
+        .is_some_and(|mark| mark.payload().line == anchor.number())
+      {
+        scan_cursor += 1;
+      }
+      let line_marks = &mut self.marks[from..scan_cursor];
+      if !line_marks
+        .iter()
+        .any(|mark| mark.payload().ends == Ends::Opens)
+      {
+        continue;
+      }
+      let row = measure
+        .cells(anchor)
+        .place_marks(line_marks, measure.budget);
+      let text = anchor.text();
+      let line_start = anchor.span().start();
+      for mark in line_marks.iter() {
+        let phrase = *mark.payload();
+        if phrase.ends != Ends::Opens {
+          continue;
+        }
+        let Some(index) = placement_of(phrase.at) else {
+          continue;
+        };
+        let placement = &mut placements[index];
+        let covered = placement.opening.line().covered();
+        let before = covered.start() - line_start;
+        let at_first_nonblank = u64::try_from(before)
+          .is_ok_and(|bytes| bytes <= measure.budget.bytes)
+          && text[..before].chars().all(char::is_whitespace)
+          && text[before..]
+            .chars()
+            .next()
+            .is_some_and(|first| !first.is_whitespace());
+        let drawn = !row.left_elided && mark.starts_in_window();
+        placement.compact = style.opens_in_margin(Onset::new(drawn, at_first_nonblank));
+      }
+    }
+
+    // Propagate the settled `compact` flags back onto every mark whose placement is compact.
+    for mark in &mut self.marks[marks_from..] {
+      let phrase = *mark.payload();
+      if matches!(phrase.ends, Ends::Opens | Ends::Closes)
+        && let Some(index) = placement_of(phrase.at)
+      {
+        mark.payload_mut().compact = placements[index].compact;
+      }
+    }
+
     // Whether any BRACKET opens at a line, which is the only thing about the spans that the elision
-    // rule needs — see [`elide::shown_between`] for why the context reach each of them computes is
-    // always dominated by the next anchor and therefore drops out.
-    //
-    // This was a sorted `Vec<(first, reach)>` searched for the maximum reach at a line. The reach
-    // half is gone with the term that made it necessary; what is left is a set of line numbers, and
-    // the search over it is what keeps this renderer's cost `O(k log k)` in the caller's label count
-    // — the bound its own resource audit fixed. The HTML renderer answers the same question by
-    // scanning, because it has nowhere to put a sorted set; that is the price of no allocator and it
-    // is stated where it is paid, rather than charged to this file as well.
+    // rule needs.
     let mut opens: Vec<u64> = placements
       .iter()
       .filter(|placement| placement.closing.is_some())
@@ -1470,25 +1523,92 @@ impl<'a> Plan<'a> {
       let mut after = None;
       if let Some(previous) = above {
         let number = anchor.number();
-        let shown = elide::shown_between(
+        match elide::between(
           previous.number(),
           number,
           opens_a_bracket(previous.number()),
-        );
-        let mut line = previous;
-        while line.number() < shown {
-          let Some(next) = source.line_after(line) else {
+          context_before,
+          context_after,
+        ) {
+          elide::Between::All => {
+            let mut line = previous;
+            while line.number() + 1 < number {
+              let Some(next) = source.line_after(line) else {
+                break;
+              };
+              line = next;
+              self.take_line(line, &mut cursor, None);
+            }
+          }
+          elide::Between::Gap {
+            after_previous,
+            before_next,
+          } => {
+            let mut line = previous;
+            while line.number() < after_previous {
+              let Some(next) = source.line_after(line) else {
+                break;
+              };
+              line = next;
+              self.take_line(line, &mut cursor, None);
+            }
+
+            let mut lead = anchor;
+            while lead.number() > before_next {
+              let Some(before) = source.line_before(lead) else {
+                break;
+              };
+              lead = before;
+            }
+
+            let gap = (line.number() + 1 < lead.number()).then_some(line.number());
+            if lead.number() < number {
+              let mut first_after_gap = gap;
+              while lead.number() < number {
+                self.take_line(lead, &mut cursor, first_after_gap.take());
+                let Some(next) = source.line_after(lead) else {
+                  break;
+                };
+                lead = next;
+              }
+            } else {
+              after = gap;
+            }
+          }
+        }
+      } else if context_before > 0 {
+        let from = elide::context_before(anchor.number(), context_before);
+        let mut lead = anchor;
+        while lead.number() > from {
+          let Some(before) = source.line_before(lead) else {
             break;
           };
-          line = next;
-          self.take_line(line, &mut cursor, None);
+          lead = before;
         }
-        if line.number() < number - 1 {
-          after = Some(line.number());
+        while lead.number() < anchor.number() {
+          self.take_line(lead, &mut cursor, None);
+          let Some(next) = source.line_after(lead) else {
+            break;
+          };
+          lead = next;
         }
       }
       self.take_line(anchor, &mut cursor, after);
       above = Some(anchor);
+    }
+
+    if let Some(last) = above
+      && context_after > 0
+    {
+      let until = elide::context_after(last.number(), context_after);
+      let mut line = last;
+      while line.number() < until {
+        let Some(next) = source.line_after(line) else {
+          break;
+        };
+        line = next;
+        self.take_line(line, &mut cursor, None);
+      }
     }
 
     // ── The connectors ──────────────────────────────────────────────────────────────────────

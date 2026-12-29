@@ -375,11 +375,10 @@ fn render_into(case: &Case, out: &mut impl core::fmt::Write) -> core::fmt::Resul
     Location::new(0, case.span),
   )
   .with_primary_label("here");
-  Terminal::plain().with_tab_width(case.tab_width).render(
-    &diagnostic,
-    &[Input::new(Source::new(&case.text))],
-    out,
-  )
+  Terminal::plain()
+    .with_width(Terminal::<Theme>::max_rendered_width())
+    .with_tab_width(case.tab_width)
+    .render(&diagnostic, &[Input::new(Source::new(&case.text))], out)
 }
 
 #[test]
@@ -1108,6 +1107,7 @@ mod the_size_contract {
 
       let mut out = Accepting::default();
       Terminal::plain()
+        .with_width(Terminal::<Theme>::max_rendered_width())
         .render(&diagnostic, &[Input::new(Source::new(&text))], &mut out)
         .expect("a counting writer never refuses");
       out.taken
@@ -1145,6 +1145,7 @@ mod the_size_contract {
     .with_primary_label("here")
     .with_labels(&labels);
     Terminal::plain()
+      .with_width(Terminal::<Theme>::max_rendered_width())
       .render(&diagnostic, &[Input::new(Source::new(&text))], &mut frame)
       .expect("a String is writable");
     assert_eq!(

@@ -1,6 +1,6 @@
 use core::fmt;
 
-use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{Line, Span};
@@ -286,80 +286,328 @@ impl<'a> LineCells<'a> {
     // Clamped here rather than where a mark was built, so a mark carries no line of its own and
     // cannot have been measured against a different one.
     for mark in marks.iter_mut() {
-      mark.within = self.clamp(mark.covered.start())..self.clamp(mark.covered.end());
+      let start = self.clamp(mark.covered.start());
+      let end = self.clamp(mark.covered.end()).max(start);
+      mark.within = start..end;
       mark.first = None;
       mark.last = None;
       mark.anchor = None;
+      mark.in_window = false;
+      mark.columns = 0..0;
     }
 
-    // Two budgets, and the second is the one that matters. Cells bound the LAYOUT — where the
-    // elision mark goes — and are blind to a unit that occupies none: a run of U+200B or of
-    // combining marks advances zero cells for as many bytes as the caller cares to supply, so a
-    // cell check alone never trips. Bytes bound the WORK, and every input that has cost anything
-    // over five rounds of review had first to be supplied as bytes.
-    //
-    // The byte budget is spent by SLICING rather than by checking, because a check runs after the
-    // segmenter has already been over the cluster it rejects. One eight-megabyte grapheme cluster
-    // is one unit, so the check fired once — having read all eight megabytes to get there, against
-    // a budget of sixty-four kilobytes.
-    let (within, whole) = self.capped(budget.bytes);
-    let mut drawn = 0;
-    let mut drawn_end = 0;
-    // Nothing past the cap will be drawn, so a cap that cut the line is an elision already.
-    let mut elided = !whole;
-    for unit in Units::new(within, self.tab_width) {
-      // A subtraction against the cell budget rather than `drawn + unit.cells > cells`, which
-      // overflows for an unbounded caller. `drawn` never passes it, so this cannot.
-      //
-      // The last unit of a CUT slice is dropped, because the cluster it came from may continue past
-      // the cap and half a cluster is not something a terminal can draw. Conservative in the one
-      // direction that is safe: a cluster that happened to end exactly at the cap is elided a unit
-      // early, on a row that is being elided anyway.
-      if budget.cells - drawn < unit.cells || (!whole && unit.end == within.len()) {
-        elided = true;
-        break;
+    let text = self.line.text();
+    let byte_cap = usize::try_from(budget.bytes).unwrap_or(usize::MAX);
+
+    // Fast path: when the whole line fits within both the byte budget and the cell width, place
+    // every mark in a single pass with no cuts and no elision markers.
+    if text.len() <= byte_cap {
+      let mut drawn = 0u64;
+      let mut fits = true;
+      for unit in Units::from_column(text, self.tab_width, 1) {
+        if budget.cells - drawn < unit.cells {
+          fits = false;
+          break;
+        }
+        for mark in marks.iter_mut() {
+          let (start, end) = (mark.within.start, mark.within.end);
+          let touches = unit.start < end || (unit.start <= start && start < unit.end);
+          if touches && unit.end > start {
+            mark.first.get_or_insert(unit.column);
+            mark.last = Some(unit.column + unit.cells);
+          }
+          if mark.anchor.is_none() && start < unit.end {
+            mark.anchor = Some(unit.column);
+          }
+        }
+        drawn += unit.cells;
       }
+
+      if fits {
+        let stop = drawn + 1;
+        for mark in marks.iter_mut() {
+          mark.in_window = true;
+          mark.columns = match (mark.first, mark.last) {
+            (Some(from), Some(to)) => from..to,
+            _ => {
+              let at = mark.anchor.unwrap_or(stop);
+              at..at
+            }
+          };
+        }
+        return Row {
+          drawn_start: 0,
+          drawn_end: text.len(),
+          start_column: 1,
+          left_elided: false,
+          right_elided: false,
+        };
+      }
+
+      // Reset partial mark state before computing the windowed row.
+      for mark in marks.iter_mut() {
+        mark.first = None;
+        mark.last = None;
+        mark.anchor = None;
+      }
+    }
+
+    let row = self.choose_window(marks, budget, byte_cap);
+    self.place_in_window(marks, row);
+    row
+  }
+
+  /// Chooses a bounded byte window around `marks` whose rendered width, including any leading or
+  /// trailing `…` (1 cell each), never exceeds `budget.cells`, examining at most `byte_cap` bytes.
+  fn choose_window<T>(&self, marks: &[Mark<T>], budget: Budget, byte_cap: usize) -> Row {
+    let text = self.line.text();
+    let width = budget.cells;
+
+    if width <= 1 {
+      return Row {
+        drawn_start: 0,
+        drawn_end: 0,
+        start_column: 1,
+        left_elided: false,
+        right_elided: true,
+      };
+    }
+
+    // A context line with no marks on it anchors at column 1 and elides only the right edge.
+    if marks.is_empty() {
+      let (within, whole) = self.capped(budget.bytes);
+      let limit = width - 1;
+      let mut drawn = 0u64;
+      let mut drawn_end = 0usize;
+      for unit in Units::from_column(within, self.tab_width, 1) {
+        if limit - drawn < unit.cells || (!whole && unit.end == within.len()) {
+          break;
+        }
+        drawn += unit.cells;
+        drawn_end = unit.end;
+      }
+      return Row {
+        drawn_start: 0,
+        drawn_end,
+        start_column: 1,
+        left_elided: false,
+        right_elided: true,
+      };
+    }
+
+    // Slice a bounded byte neighborhood centered on the anchor mark (`marks[0]`, primary or
+    // earliest caller-order mark) so segmentation never examines more than `budget.bytes` bytes.
+    let anchor = &marks[0].within;
+    let (raw_lo, raw_hi) = if text.len() <= byte_cap {
+      (0, text.len())
+    } else {
+      let half = byte_cap / 2;
+      let lo = anchor.start.saturating_sub(half).min(text.len() - byte_cap);
+      (lo, lo + byte_cap)
+    };
+    let mut slice_lo = raw_lo;
+    while slice_lo < raw_hi && !text.is_char_boundary(slice_lo) {
+      slice_lo += 1;
+    }
+    let mut slice_hi = raw_hi;
+    while slice_hi > slice_lo && !text.is_char_boundary(slice_hi) {
+      slice_hi -= 1;
+    }
+
+    let left_byte_cut = slice_lo > 0;
+    let right_byte_cut = slice_hi < text.len();
+    let slice = &text[slice_lo..slice_hi];
+
+    // Drop the first grapheme cluster on a left byte cut and the last on a right byte cut, because
+    // a byte cap can land inside a multi-codepoint cluster.
+    let safe_start = if left_byte_cut && !slice.is_empty() {
+      GraphemeCursor::new(0, slice.len(), true)
+        .next_boundary(slice, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(slice.len())
+    } else {
+      0
+    };
+    let safe_end = if right_byte_cut && safe_start < slice.len() {
+      GraphemeCursor::new(slice.len(), slice.len(), true)
+        .prev_boundary(slice, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(safe_start)
+    } else {
+      slice.len()
+    };
+
+    if safe_start >= safe_end {
+      let left_elided = left_byte_cut;
+      return Row {
+        drawn_start: slice_lo,
+        drawn_end: slice_lo,
+        start_column: if left_elided { 2 } else { 1 },
+        left_elided,
+        right_elided: true,
+      };
+    }
+
+    let safe_lo = slice_lo + safe_start;
+    let safe_hi = slice_lo + safe_end;
+    let safe = &text[safe_lo..safe_hi];
+
+    // Snap the anchor mark to whole grapheme-cluster boundaries in `safe`.
+    let a_lo = anchor.start.clamp(safe_lo, safe_hi) - safe_lo;
+    let a_hi = anchor.end.clamp(safe_lo, safe_hi) - safe_lo;
+    let mut f_start = cluster_start_at(safe, a_lo);
+    let mut f_end = if a_hi == a_lo {
+      next_cluster(safe, f_start).unwrap_or(f_start)
+    } else {
+      cluster_end_at(safe, a_hi)
+    };
+
+    // Frame additional marks on the same line when they fit together with the anchor inside the
+    // available window width; marks too far away stay outside and point at `…`.
+    for mark in &marks[1..] {
+      if mark.within.end < safe_lo || mark.within.start > safe_hi {
+        continue;
+      }
+      let m_lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
+      let m_hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
+      let m_start = cluster_start_at(safe, m_lo);
+      let m_end = if m_hi == m_lo {
+        next_cluster(safe, m_start).unwrap_or(m_start)
+      } else {
+        cluster_end_at(safe, m_hi)
+      };
+      let cand_s = f_start.min(m_start);
+      let cand_e = f_end.max(m_end);
+      let need_left = cand_s > 0 || left_byte_cut;
+      let need_right = cand_e < safe.len() || right_byte_cut;
+      let reserved = u64::from(need_left) + u64::from(need_right);
+      let start_col = if need_left { 2 } else { 1 };
+      if let Some(avail) = width.checked_sub(reserved)
+        && fits_within(&safe[cand_s..cand_e], self.tab_width, start_col, avail).is_some()
+      {
+        f_start = cand_s;
+        f_end = cand_e;
+      }
+    }
+
+    let (rel_start, rel_end) =
+      if !left_byte_cut && fits_within(&safe[..f_end], self.tab_width, 1, width - 1).is_some() {
+        // Start of line fits with the focus and trailing `…`: do not left-elide.
+        (0, extend_right(safe, 0, self.tab_width, 1, width - 1))
+      } else if !right_byte_cut
+        && fits_within(&safe[f_start..], self.tab_width, 2, width - 1).is_some()
+      {
+        // End of line fits with the focus and leading `…`: do not right-elide.
+        let state = BackwardMeasure::of_slice(&safe[f_start..], self.tab_width);
+        let start = extend_left(safe, f_start, state, 2, width - 1);
+        (start, safe.len())
+      } else {
+        // Both ends cut, or a single focus wider than the window.
+        let usable = width - 2;
+        if usable > 0
+          && let Some(focus_cells) = fits_within(&safe[f_start..f_end], self.tab_width, 2, usable)
+        {
+          let left_target = (usable - focus_cells) / 2;
+          let state = BackwardMeasure::of_slice(&safe[f_start..f_end], self.tab_width);
+          let start = extend_left(safe, f_start, state, 2, focus_cells + left_target);
+          let end = extend_right(safe, start, self.tab_width, 2, usable);
+          (start, end)
+        } else {
+          // Focus is wider than the usable window: show from near the focus start to trailing `…`.
+          let mut start = if !left_byte_cut && f_start == 0 {
+            0
+          } else {
+            let left_ctx = if usable >= 16 { (usable / 8).min(8) } else { 0 };
+            if left_ctx > 0 {
+              extend_left(
+                safe,
+                f_start,
+                BackwardMeasure::new(self.tab_width),
+                2,
+                left_ctx,
+              )
+            } else {
+              f_start
+            }
+          };
+          let left_elided = left_byte_cut || start > 0;
+          let start_col = if left_elided { 2 } else { 1 };
+          let limit = width - u64::from(left_elided) - 1;
+          let mut end = extend_right(safe, start, self.tab_width, start_col, limit);
+          if end <= f_start && start < f_start {
+            start = f_start;
+            let left_elided = left_byte_cut || start > 0;
+            let start_col = if left_elided { 2 } else { 1 };
+            let limit = width - u64::from(left_elided) - 1;
+            end = extend_right(safe, start, self.tab_width, start_col, limit);
+          }
+          (start, end)
+        }
+      };
+
+    let drawn_start = safe_lo + rel_start;
+    let drawn_end = safe_lo + rel_end;
+    let left_elided = drawn_start > 0;
+    let right_elided = drawn_end < text.len();
+    Row {
+      drawn_start,
+      drawn_end,
+      start_column: if left_elided { 2 } else { 1 },
+      left_elided,
+      right_elided,
+    }
+  }
+
+  /// Places every mark against the chosen window in one forward pass matching
+  /// [`write_expanded_range`](Self::write_expanded_range).
+  fn place_in_window<T>(&self, marks: &mut [Mark<T>], row: Row) {
+    let slice = &self.line.text()[row.drawn_start..row.drawn_end];
+    let mut stop = row.start_column;
+    for unit in Units::from_column(slice, self.tab_width, row.start_column) {
+      let abs_start = row.drawn_start + unit.start;
+      let abs_end = row.drawn_start + unit.end;
       for mark in marks.iter_mut() {
         let (start, end) = (mark.within.start, mark.within.end);
-        // `columns_for`'s predicate, so the two cannot answer differently inside the window.
-        let touches = unit.start < end || (unit.start <= start && start < unit.end);
-        if touches && unit.end > start {
+        let touches = abs_start < end || (abs_start <= start && start < abs_end);
+        if touches && abs_end > start {
           mark.first.get_or_insert(unit.column);
           mark.last = Some(unit.column + unit.cells);
         }
-        // What `column_at` would answer for `start`, carried along rather than fetched by a second
-        // walk when the span turns out to touch nothing.
-        if mark.anchor.is_none() && start < unit.end {
+        if mark.anchor.is_none() && start >= row.drawn_start && start < abs_end {
           mark.anchor = Some(unit.column);
         }
       }
-      drawn += unit.cells;
-      drawn_end = unit.end;
+      stop = unit.column + unit.cells;
     }
 
-    let stop = drawn + 1;
     for mark in marks.iter_mut() {
-      // Recorded BEFORE the elision mark is handed out below, because that is the last moment the
-      // two are distinguishable: past it a mark that reached no cell of the source carries the same
-      // column as one that starts on the last drawn cell and runs out past it.
-      mark.in_window = !elided || mark.first.is_some();
-      // A span running past the drawn text reaches the elision mark, so it is drawn over it: that
-      // is what tells a reader the span continues out there. Without this the underline would stop
-      // at the last drawn cell and claim the span ended with the row.
-      if elided && mark.within.end > drawn_end {
+      let starts_before = row.left_elided && mark.within.start < row.drawn_start;
+      let starts_after = row.right_elided
+        && (mark.within.start > row.drawn_end
+          || (mark.within.start == row.drawn_end && mark.first.is_none()));
+      mark.in_window = !starts_before && !starts_after;
+
+      if starts_before {
+        mark.first = Some(1);
+        mark.last.get_or_insert(2);
+      }
+      if row.right_elided
+        && (mark.within.end > row.drawn_end
+          || (mark.within.start == row.drawn_end && mark.first.is_none()))
+      {
         mark.first.get_or_insert(stop);
         mark.last = Some(stop + 1);
       }
       mark.columns = match (mark.first, mark.last) {
         (Some(from), Some(to)) => from..to,
         _ => {
-          let at = mark.anchor.unwrap_or(stop);
+          let at = mark.anchor.unwrap_or(if starts_before { 1 } else { stop });
           at..at
         }
       };
     }
-
-    Row { drawn_end, elided }
   }
 
   /// The same walk as [`write_expanded`](Self::write_expanded), replaying to a byte offset.
@@ -390,26 +638,31 @@ impl<'a> LineCells<'a> {
     out: &mut impl Advances,
     byte_end: usize,
   ) -> fmt::Result {
-    let text = self.upto(byte_end);
+    self.write_expanded_range(out, 0, byte_end, 1)
+  }
+
+  /// Writes `byte_start..byte_end` of this line with tabs expanded relative to 1-based
+  /// `start_column` and control characters replaced by visible stand-ins.
+  ///
+  /// Uses the exact same [`Units::from_column`] walk as [`place_marks`](Self::place_marks) so
+  /// rendered source text and marker rows stay aligned cell for cell across tabs, wide characters,
+  /// and window cuts.
+  pub(crate) fn write_expanded_range(
+    &self,
+    out: &mut impl Advances,
+    byte_start: usize,
+    byte_end: usize,
+    start_column: u64,
+  ) -> fmt::Result {
+    let text = self.range(byte_start, byte_end);
     let mut picture = [0; 4];
-    for unit in Units::new(text, self.tab_width) {
+    for unit in Units::from_column(text, self.tab_width, start_column) {
       let cluster = &text[unit.start..unit.end];
-      // Before the control arm, and that ORDER is the tab's whole exception. `control_picture` has
-      // a picture for a tab like every other C0 character, so reaching it first would draw one `␉`
-      // where `unit.cells` cells were counted — a marker misplaced by the width of a stop. A tab is
-      // a device unit here and a glyph nowhere else, so it is spent here and the lookup stays
-      // unconditional for everyone who has no stop to spend it against.
       if cluster == "\t" {
         for _ in 0..unit.cells {
           out.advance(" ", 1)?;
         }
       } else if holds_a_control(cluster) {
-        // One cell per stand-in, which is the SUBSTITUTION's width and not the cluster's. The two
-        // are the same for every control character a line can hold — the table gives each of them
-        // one cell — and they part on exactly one input, `CR LF`, which UAX#29 joins into a single
-        // cluster of width 1 while two pictures occupy two cells. A `Line`'s text is what lies
-        // between two breaks and so cannot contain U+000A, which is why that input cannot arrive
-        // here; `a_carriage_return_is_one_cell_wherever_it_is_measured` is what says so.
         for character in cluster.chars() {
           let stand_in = control_picture(character).unwrap_or(character);
           out.advance(stand_in.encode_utf8(&mut picture), 1)?;
@@ -437,12 +690,21 @@ impl<'a> LineCells<'a> {
   /// Total rather than slicing whatever it is handed: a `&str` cannot be cut inside a character,
   /// and a renderer that panics on an offset is a diagnostic lost.
   fn upto(&self, byte_end: usize) -> &'a str {
+    self.range(0, byte_end)
+  }
+
+  /// The line's text across `byte_start..byte_end`, moved onto character boundaries.
+  fn range(&self, byte_start: usize, byte_end: usize) -> &'a str {
     let text = self.line.text();
     let mut end = byte_end.min(text.len());
     while !text.is_char_boundary(end) {
       end -= 1;
     }
-    &text[..end]
+    let mut start = byte_start.min(end);
+    while start < end && !text.is_char_boundary(start) {
+      start += 1;
+    }
+    &text[start..end]
   }
 
   /// The most of this line that `bytes` allows to be looked at, and whether that is all of it.
@@ -578,6 +840,12 @@ impl<T> Mark<T> {
     &self.payload
   }
 
+  /// Mutably accesses what the caller attached to it.
+  #[inline]
+  pub(crate) const fn payload_mut(&mut self) -> &mut T {
+    &mut self.payload
+  }
+
   /// Returns the display columns the mark occupies, already inside the drawable window.
   #[inline]
   pub(crate) fn columns(&self) -> core::ops::Range<u64> {
@@ -605,17 +873,31 @@ impl<T> Mark<T> {
   }
 }
 
-/// Where one line's drawn row stopped, and whether anything was left over.
+/// Where one line's drawn row begins and ends, and whether either side was elided.
 ///
 /// One [`Row`] per walk and one walk per line, so every mark on the line is placed against the same
-/// stop — see [`LineCells::place_marks`].
+/// window — see [`LineCells::place_marks`].
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Row {
-  /// The byte offset the walk stopped at: the only thing the writer is told, and the only unit in
-  /// which the stop is expressed anywhere. A cell count was here too and nothing production read
-  /// it — carrying the stop in two units is how the walk and the row came to disagree.
+  /// The line-relative byte offset where the drawn source slice begins.
+  pub(crate) drawn_start: usize,
+  /// The line-relative byte offset where the drawn source slice ends.
   pub(crate) drawn_end: usize,
-  /// Whether the budget cut the line short.
-  pub(crate) elided: bool,
+  /// The 1-based display column where the drawn source slice begins (`1`, or `2` after a leading
+  /// `…`). Passed to [`LineCells::write_expanded_range`] so tab stops match [`LineCells::place_marks`].
+  pub(crate) start_column: u64,
+  /// Whether characters before `drawn_start` were omitted and represented by a leading `…`.
+  pub(crate) left_elided: bool,
+  /// Whether characters after `drawn_end` were omitted and represented by a trailing `…`.
+  pub(crate) right_elided: bool,
+}
+
+impl Row {
+  /// Whether either edge of the line was cut.
+  #[cfg(test)]
+  pub(crate) const fn elided(&self) -> bool {
+    self.left_elided || self.right_elided
+  }
 }
 
 /// One grapheme cluster, and the cells a terminal gives it.
@@ -707,14 +989,148 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
-  /// The units of `text`, which is a whole line or as much of one as a budget allows.
+  /// The units of `text`, starting at display column 1.
   fn new(text: &'a str, tab_width: u64) -> Self {
+    Self::from_column(text, tab_width, 1)
+  }
+
+  /// The units of `text`, starting at 1-based display column `start_column`.
+  fn from_column(text: &'a str, tab_width: u64, start_column: u64) -> Self {
     Self {
       clusters: text.grapheme_indices(true),
       tab_width,
-      column: 1,
+      column: start_column.max(1),
     }
   }
+}
+
+/// Exact cell-width tracker for extending a window leftwards one grapheme cluster at a time.
+///
+/// Because any tab aligns the cursor to a tab stop, the width of everything after the leftmost tab
+/// is invariant when clusters are prepended on the left. Each prepended cluster therefore updates
+/// the exact width from `start_column` in O(1), and the width is monotonically non-decreasing.
+#[derive(Debug, Clone, Copy)]
+struct BackwardMeasure {
+  tab_width: u64,
+  before_tab: u64,
+  after_first_tab: Option<u64>,
+}
+
+impl BackwardMeasure {
+  const fn new(tab_width: u64) -> Self {
+    Self {
+      tab_width,
+      before_tab: 0,
+      after_first_tab: None,
+    }
+  }
+
+  fn of_slice(slice: &str, tab_width: u64) -> Self {
+    let mut state = Self::new(tab_width);
+    let mut cursor = GraphemeCursor::new(slice.len(), slice.len(), true);
+    let mut end = slice.len();
+    while let Ok(Some(start)) = cursor.prev_boundary(slice, 0) {
+      state.prepend(&slice[start..end]);
+      end = start;
+    }
+    state
+  }
+
+  fn prepend(&mut self, cluster: &str) {
+    if cluster == "\t" {
+      self.after_first_tab = Some(match self.after_first_tab {
+        None => self.before_tab,
+        Some(tail) => next_stop(self.before_tab, self.tab_width) + tail,
+      });
+      self.before_tab = 0;
+    } else {
+      self.before_tab += width_of(cluster);
+    }
+  }
+
+  const fn cells(&self, start_column: u64) -> u64 {
+    match self.after_first_tab {
+      None => self.before_tab,
+      Some(tail) => {
+        let base = start_column - 1;
+        next_stop(base + self.before_tab, self.tab_width) - base + tail
+      }
+    }
+  }
+}
+
+fn next_cluster(safe: &str, pos: usize) -> Option<usize> {
+  GraphemeCursor::new(pos, safe.len(), true)
+    .next_boundary(safe, 0)
+    .ok()
+    .flatten()
+}
+
+fn cluster_start_at(safe: &str, pos: usize) -> usize {
+  let mut cursor = GraphemeCursor::new(pos, safe.len(), true);
+  if cursor.is_boundary(safe, 0).unwrap_or(true) {
+    pos
+  } else {
+    cursor.prev_boundary(safe, 0).ok().flatten().unwrap_or(0)
+  }
+}
+
+fn cluster_end_at(safe: &str, pos: usize) -> usize {
+  let mut cursor = GraphemeCursor::new(pos, safe.len(), true);
+  if cursor.is_boundary(safe, 0).unwrap_or(true) {
+    pos
+  } else {
+    cursor
+      .next_boundary(safe, 0)
+      .ok()
+      .flatten()
+      .unwrap_or(safe.len())
+  }
+}
+
+fn fits_within(slice: &str, tab_width: u64, start_column: u64, limit: u64) -> Option<u64> {
+  let mut drawn = 0u64;
+  for unit in Units::from_column(slice, tab_width, start_column) {
+    if limit - drawn < unit.cells {
+      return None;
+    }
+    drawn += unit.cells;
+  }
+  Some(drawn)
+}
+
+fn extend_left(
+  safe: &str,
+  from: usize,
+  mut state: BackwardMeasure,
+  start_column: u64,
+  limit: u64,
+) -> usize {
+  let mut start = from;
+  let mut cursor = GraphemeCursor::new(from, safe.len(), true);
+  while let Ok(Some(prev)) = cursor.prev_boundary(safe, 0) {
+    let mut candidate = state;
+    candidate.prepend(&safe[prev..start]);
+    if candidate.cells(start_column) > limit {
+      break;
+    }
+    state = candidate;
+    start = prev;
+  }
+  start
+}
+
+fn extend_right(safe: &str, from: usize, tab_width: u64, start_column: u64, limit: u64) -> usize {
+  let mut drawn = 0u64;
+  let mut end = from;
+  for unit in Units::from_column(&safe[from..], tab_width, start_column) {
+    if limit - drawn < unit.cells {
+      break;
+    }
+    drawn += unit.cells;
+    end = from + unit.end;
+  }
+  end
 }
 
 /// The placement units of a fragment that is already being drawn, and the cells each occupies.

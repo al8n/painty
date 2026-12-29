@@ -1273,3 +1273,59 @@ fn a_thousand_diagnostics_read_the_source_in_one_pass() {
     );
   }
 }
+
+#[cfg(any(feature = "terminal", feature = "html"))]
+#[test]
+fn the_line_before_one_is_the_line_the_walk_would_have_reached() {
+  for text in [
+    "",
+    "single",
+    "\n",
+    "\r\n",
+    "\r",
+    "\n\r",
+    "one\ntwo\nthree\n",
+    "one\r\ntwo\rthree\nfour",
+    "α\n\r\n日本語\r🎨",
+  ] {
+    let unindexed = Source::new(text);
+    let mut storage = std::vec![0u32; LineIndex::count(text)];
+    let index = LineIndex::build(text, &mut storage).expect("short text fits in u32");
+    let indexed = Source::with_index(text, index);
+
+    let all: std::vec::Vec<_> = unindexed.lines().collect();
+    assert_eq!(
+      unindexed.line_before(all[0]),
+      None,
+      "{text:?}: before line 1"
+    );
+    assert_eq!(
+      indexed.line_before(all[0]),
+      None,
+      "{text:?}: indexed before line 1"
+    );
+
+    for pair in all.windows(2) {
+      let prev = pair[0];
+      let next = pair[1];
+      assert_eq!(
+        unindexed.line_before(next),
+        Some(prev),
+        "{text:?}: unindexed line_before({})",
+        next.number()
+      );
+      assert_eq!(
+        indexed.line_before(next),
+        Some(prev),
+        "{text:?}: indexed line_before({})",
+        next.number()
+      );
+      assert_eq!(
+        unindexed.line_after(prev),
+        Some(next),
+        "{text:?}: round-trip line_after({})",
+        prev.number()
+      );
+    }
+  }
+}

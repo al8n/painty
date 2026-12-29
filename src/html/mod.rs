@@ -173,23 +173,34 @@ use crate::{
 /// One element per thing, one class per role, and every byte of the caller's text escaped on its
 /// way out. See [the module documentation](self) for the class vocabulary and for what this
 /// deliberately does not do.
-///
-/// # Nothing to configure, and it is `#[non_exhaustive]` anyway
-///
-/// A terminal renderer has to know a palette, a colour capability and a tab width because it
-/// resolves appearance itself. This resolves none: appearance is the stylesheet's. So there is
-/// nothing to configure today, and the attribute is what keeps that from being a promise — a
-/// caller cannot write `Html` as a literal, so a field added later is not a breaking change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub struct Html;
+pub struct Html {
+  context_before: u64,
+  context_after: u64,
+}
 
 impl Html {
-  /// The renderer.
+  /// The renderer, with no extra context lines before or after marked regions.
   #[inline]
   #[must_use]
   pub const fn new() -> Self {
-    Self
+    Self {
+      context_before: 0,
+      context_after: 0,
+    }
+  }
+
+  /// Sets how many lines of source context to show before and after each marked region.
+  ///
+  /// Defaults to `(0, 0)`. Context clamps to the start and end of the input, and a single omitted
+  /// line between two context regions is drawn as that line rather than as an elision row.
+  #[inline]
+  #[must_use]
+  pub const fn with_context_lines(mut self, before: u64, after: u64) -> Self {
+    self.context_before = before;
+    self.context_after = after;
+    self
   }
 
   /// Writes `diagnostic` against the caller's inputs.
@@ -204,7 +215,12 @@ impl Html {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
-    Page { out }.render(diagnostic, inputs)
+    Page {
+      out,
+      context_before: self.context_before,
+      context_after: self.context_after,
+    }
+    .render(diagnostic, inputs)
   }
 }
 
@@ -320,6 +336,8 @@ const fn role_of(primary: bool) -> Role {
 /// then a question about two method names rather than about every string in the file.
 struct Page<'a> {
   out: &'a mut dyn fmt::Write,
+  context_before: u64,
+  context_after: u64,
 }
 
 impl Page<'_> {
@@ -536,30 +554,96 @@ impl Page<'_> {
       }
 
       if let Some(previous) = above {
-        let shown = elide::shown_between(
+        match elide::between(
           previous.number(),
           anchor.number(),
           opens_a_bracket(marks.clone(), previous),
-        );
-        let mut line = previous;
-        while line.number() < shown {
-          let Some(after) = source.line_after(line) else {
+          self.context_before,
+          self.context_after,
+        ) {
+          elide::Between::All => {
+            let mut line = previous;
+            while line.number() + 1 < anchor.number() {
+              let Some(after) = source.line_after(line) else {
+                break;
+              };
+              line = after;
+              self.separate(&mut first)?;
+              self.row(line, marks.clone())?;
+            }
+          }
+          elide::Between::Gap {
+            after_previous,
+            before_next,
+          } => {
+            let mut line = previous;
+            while line.number() < after_previous {
+              let Some(after) = source.line_after(line) else {
+                break;
+              };
+              line = after;
+              self.separate(&mut first)?;
+              self.row(line, marks.clone())?;
+            }
+
+            let mut lead = anchor;
+            while lead.number() > before_next {
+              let Some(before) = source.line_before(lead) else {
+                break;
+              };
+              lead = before;
+            }
+
+            if line.number() + 1 < lead.number() {
+              self.separate(&mut first)?;
+              self.elision()?;
+            }
+            while lead.number() < anchor.number() {
+              self.separate(&mut first)?;
+              self.row(lead, marks.clone())?;
+              let Some(after) = source.line_after(lead) else {
+                break;
+              };
+              lead = after;
+            }
+          }
+        }
+      } else if self.context_before > 0 {
+        let from = elide::context_before(anchor.number(), self.context_before);
+        let mut lead = anchor;
+        while lead.number() > from {
+          let Some(before) = source.line_before(lead) else {
             break;
           };
-          line = after;
-          self.separate(&mut first)?;
-          self.row(line, marks.clone())?;
+          lead = before;
         }
-        // Read off the line actually reached rather than off `shown`, so a source that ends early
-        // says so with a gap instead of claiming rows it never drew.
-        if line.number() < anchor.number() - 1 {
+        while lead.number() < anchor.number() {
           self.separate(&mut first)?;
-          self.elision()?;
+          self.row(lead, marks.clone())?;
+          let Some(after) = source.line_after(lead) else {
+            break;
+          };
+          lead = after;
         }
       }
       self.separate(&mut first)?;
       self.row(anchor, marks.clone())?;
       above = Some(anchor);
+    }
+
+    if let Some(last) = above
+      && self.context_after > 0
+    {
+      let until = elide::context_after(last.number(), self.context_after);
+      let mut line = last;
+      while line.number() < until {
+        let Some(after) = source.line_after(line) else {
+          break;
+        };
+        line = after;
+        self.separate(&mut first)?;
+        self.row(line, marks.clone())?;
+      }
     }
 
     self.close("pre")?;

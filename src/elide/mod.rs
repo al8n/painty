@@ -38,45 +38,78 @@ mod tests;
 /// opening, three lines, a gap and its closing, and not ten million rows.
 pub(crate) const CONTEXT: u64 = 3;
 
-/// The last line drawn between two anchors, which is `previous` itself when nothing is drawn
-/// between them.
+/// How lines between two strictly increasing anchors `previous` and `next` are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Between {
+  /// Draw every line between `previous` and `next` with no elision row (either the two context
+  /// regions meet/overlap or at most one line would be hidden).
+  All,
+  /// Draw lines `(previous + 1)..=after_previous`, then one elision row, then lines
+  /// `before_next..next`. Always satisfies `previous <= after_previous`,
+  /// `after_previous.saturating_add(2) < before_next`, and `before_next <= next`.
+  Gap {
+    after_previous: u64,
+    before_next: u64,
+  },
+}
+
+/// Returns the first 1-based line number to draw before the first anchor `first`.
 ///
-/// `opens_a_bracket` says whether any span that reaches a later line **opens on** `previous`. Only
-/// such a span earns context after it; an anchor that is merely where some other span ends, or
-/// where a single-line label sits, is followed straight by the gap.
+/// Clamps at line 1 without underflowing for any `before` up to `u64::MAX`.
+pub(crate) const fn context_before(first: u64, before: u64) -> u64 {
+  let earliest = first.saturating_sub(before);
+  if earliest < 1 { 1 } else { earliest }
+}
+
+/// Returns the last 1-based line number to attempt to draw after the last anchor `last`.
 ///
-/// # The one-line remainder
+/// Saturates at `u64::MAX`; callers stop when `Source::line_after` reaches the end of the text.
+pub(crate) const fn context_after(last: u64, after: u64) -> u64 {
+  last.saturating_add(after)
+}
+
+/// Decides which lines to draw between two anchors `previous` and `next`.
 ///
-/// One line left over between the context and the next anchor reads worse as a gap than as the line
-/// itself — a `⋮` standing for a single row says less than the row does, and costs the same space.
-/// It is also the shape a span of exactly six lines leaves behind, which is why a six-line span is
-/// drawn whole and a seven-line one is not.
-///
-/// # Total, and it does not panic
-///
-/// `next > previous` for every caller, because the anchors of one input are strictly increasing and
-/// both renderers enforce that where they build them. This used to say so with a `debug_assert` and
-/// then subtract, which is the shape a review round rejected everywhere else in this crate: a debug
-/// build panics, and the build that ships underflows `next - 1` to `u64::MAX` and draws rows off the
-/// end of the reasoning.
-///
-/// So the degenerate call answers `previous` — **nothing drawn between them** — which is the
-/// direction that is harmless if the caller's guarantee is ever wrong. A row too few is a row a
-/// reader can ask for again; a panic lands while something is already reporting an error, and a
-/// wrapped subtraction is a row count that quietly stopped being true.
+/// `opens_a_bracket` says whether any multi-line span opens on `previous` (which earns at least
+/// [`CONTEXT`] trailing lines). Caller-configured `after` and `before` extend trailing and leading
+/// context respectively; whenever the two regions meet, overlap, or leave a single omitted line in
+/// between, [`Between::All`] draws every intervening line with no elision row.
+pub(crate) const fn between(
+  previous: u64,
+  next: u64,
+  opens_a_bracket: bool,
+  before: u64,
+  after: u64,
+) -> Between {
+  if next <= previous {
+    return Between::All;
+  }
+  let trail = if opens_a_bracket && CONTEXT > after {
+    CONTEXT
+  } else {
+    after
+  };
+  let after_previous = previous.saturating_add(trail);
+  let before_next = next.saturating_sub(before);
+  if after_previous.saturating_add(2) < before_next {
+    Between::Gap {
+      after_previous,
+      before_next,
+    }
+  } else {
+    Between::All
+  }
+}
+
+/// The last line drawn between two anchors when no extra caller context is requested, which is
+/// `previous` itself when nothing is drawn between them.
+#[cfg(test)]
 pub(crate) const fn shown_between(previous: u64, next: u64, opens_a_bracket: bool) -> u64 {
   if next <= previous {
     return previous;
   }
-  let context = if opens_a_bracket {
-    previous + CONTEXT
-  } else {
-    previous
-  };
-  let last = next - 1;
-  let mut shown = if context < last { context } else { last };
-  if next - shown == 2 {
-    shown = last;
+  match between(previous, next, opens_a_bracket, 0, 0) {
+    Between::All => next - 1,
+    Between::Gap { after_previous, .. } => after_previous,
   }
-  shown
 }

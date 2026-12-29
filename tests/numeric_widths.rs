@@ -826,6 +826,10 @@ fn pin<'a>(_witness: &'a ()) {
     // marker range is a pair of positions in it, so both are rule 1 for the same reason.
     use painty::{Theme, terminal::Terminal};
     let _: fn(Terminal<Theme>, Ordinal) -> Terminal<Theme> = Terminal::<Theme>::with_tab_width;
+    let _: fn() -> Ordinal = Terminal::<Theme>::default_width;
+    let _: fn(Terminal<Theme>, Ordinal) -> Terminal<Theme> = Terminal::<Theme>::with_width;
+    let _: fn(Terminal<Theme>, Ordinal, Ordinal) -> Terminal<Theme> =
+      Terminal::<Theme>::with_context_lines;
     let _: fn(&Terminal<Theme>, RegionLine<'a>) -> core::ops::Range<Ordinal> =
       Terminal::<Theme>::underline;
     // The ceiling on a drawn row is a distance across that same geometry, so it is rule 1 for the
@@ -842,6 +846,12 @@ fn pin<'a>(_witness: &'a ()) {
     // against one another, and a `usize` among two `u64`s is the seam the pin above warns about.
     #[cfg(feature = "svg")]
     let _: fn() -> Ordinal = Terminal::<Theme>::max_svg_message_bytes;
+  }
+
+  #[cfg(feature = "html")]
+  {
+    use painty::html::Html;
+    let _: fn(Html, Ordinal, Ordinal) -> Html = Html::with_context_lines;
   }
 
   // `painty::tokora::Adapted` has no numeric member. It had two — exact overflow counts — and

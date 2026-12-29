@@ -1,0 +1,719 @@
+//! Row windowing around marks and caller-configured context lines across renderers and styles.
+
+#![cfg(feature = "terminal")]
+
+use painty::{
+  Diagnostic, Input, Label, LineIndex, Location, Severity, Source, Span, Theme,
+  terminal::{LineCells, Terminal},
+};
+
+#[cfg(feature = "html")]
+use painty::html::Html;
+
+const TARGET: &str = "TARGET";
+
+/// Extracts the drawn source text (after the frame's gutter/margin prefix) and marker offset in
+/// cells for a single-line diagnostic rendered in `rustc` style.
+fn rustc_source_and_caret(rendered: &str) -> (&str, &str) {
+  let lines: Vec<&str> = rendered.lines().collect();
+  let src_idx = lines
+    .iter()
+    .position(|line| line.starts_with("1 | "))
+    .unwrap_or_else(|| panic!("no line 1 in rustc output:\n{rendered}"));
+  let source = &lines[src_idx]["1 | ".len()..];
+  let marker_line = lines
+    .get(src_idx + 1)
+    .unwrap_or_else(|| panic!("no marker line after line 1:\n{rendered}"));
+  let marker = marker_line
+    .strip_prefix("  | ")
+    .unwrap_or_else(|| panic!("unexpected marker prefix {marker_line:?} in:\n{rendered}"));
+  (source, marker)
+}
+
+/// Measures the exact cell width of already-expanded rendered text (no tabs remain).
+fn displayed_cells(text: &str) -> u64 {
+  let source = Source::new(text);
+  let line = source.line(1).expect("single line");
+  LineCells::new(line, 1).width()
+}
+
+/// Measures the 0-based cell offset of `needle` inside already-expanded `text`.
+fn cell_offset_of(text: &str, needle: &str) -> u64 {
+  let byte = text
+    .find(needle)
+    .unwrap_or_else(|| panic!("{needle:?} not found in {text:?}"));
+  displayed_cells(&text[..byte])
+}
+
+/// Asserts that `caret_row` places `symbol` across the exact cells occupied by `needle` in
+/// `source_row`.
+fn assert_aligned(source_row: &str, marker_row: &str, needle: &str, symbol: char, context: &str) {
+  let expected_start = cell_offset_of(source_row, needle);
+  let expected_width = displayed_cells(needle);
+  let first_byte = marker_row
+    .find(symbol)
+    .unwrap_or_else(|| panic!("{context}: missing {symbol:?} in {marker_row:?}"));
+  let actual_start = displayed_cells(&marker_row[..first_byte]);
+  let actual_width = u64::try_from(
+    marker_row[first_byte..]
+      .chars()
+      .take_while(|c| *c == symbol)
+      .count(),
+  )
+  .expect("width fits in u64");
+  assert_eq!(
+    (actual_start, actual_width),
+    (expected_start, expected_width),
+    "{context}: marker misaligned against {needle:?}\nsource: {source_row:?}\nmarker: {marker_row:?}"
+  );
+}
+
+#[cfg(feature = "svg")]
+/// Reconstructs the visible text of each `<text>` row in an SVG document and asserts every placed
+/// `<tspan x="...">` sits on the 8-pixel cell grid.
+fn svg_rows(svg: &str) -> Vec<String> {
+  const CELL: usize = 8;
+  let mut rows = Vec::new();
+  let mut rest = svg;
+  while let Some(open) = rest.find("<text ") {
+    rest = &rest[open..];
+    let body_start = rest.find('>').expect("closing > of <text>") + 1;
+    let close = rest.find("</text>").expect("closing </text>");
+    let body = &rest[body_start..close];
+    let mut row = String::new();
+    let mut cur = body;
+    while let Some(ts) = cur.find("<tspan ") {
+      cur = &cur[ts..];
+      let tag_end = cur.find('>').expect("closing > of <tspan>");
+      let tag = &cur[..tag_end];
+      if let Some(x_pos) = tag.find("x=\"") {
+        let digits: String = tag[x_pos + 3..]
+          .chars()
+          .take_while(char::is_ascii_digit)
+          .collect();
+        let x: usize = digits.parse().expect("numeric tspan x");
+        assert_eq!(x % CELL, 0, "tspan x={x} is off the {CELL}-px grid");
+      }
+      let after = &cur[tag_end + 1..];
+      let end_ts = after.find("</tspan>").expect("closing </tspan>");
+      row.push_str(&after[..end_ts]);
+      cur = &after[end_ts + "</tspan>".len()..];
+    }
+    rows.push(row);
+    rest = &rest[close + "</text>".len()..];
+  }
+  rows
+}
+
+#[test]
+fn width_defaults_and_clamping_match_the_contract() {
+  assert_eq!(Terminal::<Theme>::default_width(), 140);
+
+  let line = format!("{}\n", "a".repeat(200));
+  let message = "long line";
+  let diagnostic = Diagnostic::new(
+    "test::width",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(0, 5)),
+  )
+  .with_primary_label("here");
+  let inputs = [Input::new(Source::new(&line))];
+
+  // Width 0 clamps to 1 cell (`…`).
+  let mut clamped_low = String::new();
+  Terminal::plain()
+    .with_width(0)
+    .render(&diagnostic, &inputs, &mut clamped_low)
+    .expect("writable");
+  let (src_low, _) = rustc_source_and_caret(&clamped_low);
+  assert_eq!(src_low, "…");
+  assert_eq!(displayed_cells(src_low), 1);
+
+  // Width above `max_rendered_width()` clamps to `max_rendered_width()`.
+  let wide = format!("{}\n", "b".repeat(5_000));
+  let wide_inputs = [Input::new(Source::new(&wide))];
+  let mut clamped_high = String::new();
+  let mut exact_max = String::new();
+  Terminal::plain()
+    .with_width(u64::MAX)
+    .render(&diagnostic, &wide_inputs, &mut clamped_high)
+    .expect("writable");
+  Terminal::plain()
+    .with_width(Terminal::<Theme>::max_rendered_width())
+    .render(&diagnostic, &wide_inputs, &mut exact_max)
+    .expect("writable");
+  assert_eq!(clamped_high, exact_max);
+
+  // Exact fit at default width (140 cells) draws with no elision at all.
+  let exact_140 = format!("{}\n", "x".repeat(140));
+  let mut out_default = String::new();
+  let mut out_max = String::new();
+  Terminal::plain()
+    .render(
+      &diagnostic,
+      &[Input::new(Source::new(&exact_140))],
+      &mut out_default,
+    )
+    .expect("writable");
+  Terminal::plain()
+    .with_width(Terminal::<Theme>::max_rendered_width())
+    .render(
+      &diagnostic,
+      &[Input::new(Source::new(&exact_140))],
+      &mut out_max,
+    )
+    .expect("writable");
+  assert_eq!(out_default, out_max);
+  assert!(!out_default.contains('…'));
+
+  // `Terminal::underline` uses `self.width`, matching `render()`.
+  let far = format!("{}{TARGET}{}\n", "a".repeat(5_000), "b".repeat(5_000));
+  let source = Source::new(&far);
+  let region = source.resolve(Span::new(5_000, 5_000 + TARGET.len()));
+  let drawn_line = region.lines().next().expect("line");
+  let ul = Terminal::plain().with_width(60).underline(drawn_line);
+  let mut rendered = String::new();
+  let far_diag = Diagnostic::new(
+    "test::ul",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(5_000, 5_000 + TARGET.len())),
+  );
+  Terminal::plain()
+    .with_width(60)
+    .render(&far_diag, &[Input::new(source)], &mut rendered)
+    .expect("writable");
+  let (src, mark) = rustc_source_and_caret(&rendered);
+  let ul_start = cell_offset_of(src, TARGET) + 1;
+  assert_eq!(ul, ul_start..ul_start + TARGET.len() as u64);
+  assert_aligned(src, mark, TARGET, '^', "underline matches render");
+}
+
+#[test]
+fn mistakes_at_column_5001_and_1000000_are_visible_and_aligned_across_all_outputs() {
+  for offset in [5_000usize, 999_999usize] {
+    let mut text = String::with_capacity(offset + TARGET.len() + 256);
+    for _ in 0..offset {
+      text.push('a');
+    }
+    text.push_str(TARGET);
+    for _ in 0..200 {
+      text.push('z');
+    }
+    text.push('\n');
+
+    let span = Span::new(offset, offset + TARGET.len());
+    let message = "far column mistake";
+    let diagnostic = Diagnostic::new(
+      "test::far",
+      Severity::Error,
+      &message,
+      Location::new(0, span),
+    )
+    .with_primary_label("here");
+    let inputs = [Input::new(Source::new(&text)).with_origin("minified.js")];
+
+    // All 4 terminal styles show `TARGET` inside the 140-cell window with leading & trailing `…`.
+    for (name, terminal) in [
+      ("rustc", Terminal::plain().like_rustc()),
+      ("miette", Terminal::plain().like_miette()),
+      ("ariadne", Terminal::plain().like_ariadne()),
+      ("codespan", Terminal::plain().like_codespan()),
+    ] {
+      let mut out = String::new();
+      terminal
+        .render(&diagnostic, &inputs, &mut out)
+        .expect("writable");
+      assert!(
+        out.contains(TARGET),
+        "{name} at offset {offset} did not draw {TARGET:?}:\n{out}"
+      );
+      assert!(
+        out.contains('…'),
+        "{name} at offset {offset} missing elision mark:\n{out}"
+      );
+      if name == "rustc" {
+        let (src, mark) = rustc_source_and_caret(&out);
+        assert!(src.starts_with('…'), "expected leading `…`: {src:?}");
+        assert!(src.ends_with('…'), "expected trailing `…`: {src:?}");
+        assert!(
+          displayed_cells(src) <= Terminal::<Theme>::default_width(),
+          "row width {} exceeded default width",
+          displayed_cells(src)
+        );
+        assert_aligned(src, mark, TARGET, '^', &format!("rustc offset {offset}"));
+      } else {
+        // Verify `TARGET` and the marker glyph sit at the same display column in every style.
+        let lines: Vec<&str> = out.lines().collect();
+        let src_idx = lines
+          .iter()
+          .position(|l| l.contains(TARGET))
+          .unwrap_or_else(|| panic!("{name} offset {offset}: no row with {TARGET:?}:\n{out}"));
+        let target_col = cell_offset_of(lines[src_idx], TARGET);
+        let marker_row = lines
+          .get(src_idx + 1)
+          .unwrap_or_else(|| panic!("{name} offset {offset}: no marker row:\n{out}"));
+        let marker_pos = marker_row
+          .find(['^', '─', '┬', '━', '┳', '▲'])
+          .unwrap_or_else(|| {
+            panic!("{name} offset {offset}: no marker glyph in {marker_row:?}:\n{out}")
+          });
+        let marker_col = displayed_cells(&marker_row[..marker_pos]);
+        assert_eq!(
+          marker_col, target_col,
+          "{name} offset {offset}: marker col {marker_col} != target col {target_col}\nsrc: {:?}\nmark: {marker_row:?}",
+          lines[src_idx]
+        );
+      }
+    }
+
+    // SVG shows `TARGET` on the cell grid and stays bounded in width.
+    #[cfg(feature = "svg")]
+    {
+      let mut svg = String::new();
+      Terminal::plain()
+        .render_svg(&diagnostic, &inputs, &mut svg)
+        .expect("writable");
+      let rows = svg_rows(&svg);
+      let joined = rows.join("\n");
+      assert!(
+        joined.contains(TARGET),
+        "svg at offset {offset} did not draw {TARGET:?}:\n{joined}"
+      );
+      assert!(
+        joined.contains('…'),
+        "svg at offset {offset} missing elision mark:\n{joined}"
+      );
+    }
+
+    // HTML never cuts rows and shows `TARGET` wrapped in its primary span.
+    #[cfg(feature = "html")]
+    {
+      let mut html = String::new();
+      Html::new()
+        .render(&diagnostic, &inputs, &mut html)
+        .expect("writable");
+      assert!(
+        html.contains(&format!(
+          r#"<span class="painty-covered painty-primary">{TARGET}</span>"#
+        )),
+        "html at offset {offset} did not mark {TARGET:?}"
+      );
+    }
+  }
+}
+
+#[test]
+fn two_marks_far_apart_and_two_marks_clustered_far_along_a_line() {
+  let mut text = String::new();
+  text.push_str(&"x".repeat(9));
+  text.push_str("EARLY");
+  text.push_str(&"m".repeat(5_000));
+  text.push_str("LATE1");
+  text.push_str(&"n".repeat(20));
+  text.push_str("LATE2");
+  text.push_str(&"z".repeat(300));
+  text.push('\n');
+
+  let early_start = text.find("EARLY").unwrap();
+  let early = Span::new(early_start, early_start + 5);
+  let late1_start = text.find("LATE1").unwrap();
+  let late1 = Span::new(late1_start, late1_start + 5);
+  let late2_start = text.find("LATE2").unwrap();
+  let late2 = Span::new(late2_start, late2_start + 5);
+
+  let inputs = [Input::new(Source::new(&text))];
+  let message = "two marks";
+
+  // 1. Primary at col 10 (`EARLY`), secondary far away at col 5015 (`LATE1`):
+  //    window anchors at col 1 with no leading `…`, trailing `…` marks `LATE1`.
+  let sec = [Label::new(Location::new(0, late1), "far")];
+  let diag_early = Diagnostic::new("t", Severity::Error, &message, Location::new(0, early))
+    .with_primary_label("near")
+    .with_labels(&sec);
+  let mut out = String::new();
+  Terminal::plain()
+    .render(&diag_early, &inputs, &mut out)
+    .expect("writable");
+  let lines: Vec<&str> = out.lines().collect();
+  let idx = lines.iter().position(|l| l.starts_with("1 | ")).unwrap();
+  let src = &lines[idx]["1 | ".len()..];
+  let primary_mark = lines[idx + 1].strip_prefix("  | ").unwrap();
+  let secondary_mark = lines[idx + 2].strip_prefix("  | ").unwrap();
+  assert!(
+    !src.starts_with('…'),
+    "start fits so no leading `…`: {src:?}"
+  );
+  assert!(src.ends_with('…'), "expected trailing `…`: {src:?}");
+  assert!(displayed_cells(src) <= 140);
+  assert_aligned(src, primary_mark, "EARLY", '^', "primary early");
+  assert_aligned(
+    src,
+    secondary_mark,
+    "…",
+    '-',
+    "secondary far past right cut",
+  );
+
+  // 2. Primary far away (`LATE1`), secondary at col 10 (`EARLY`):
+  //    window frames `LATE1` with leading `…`, and `EARLY` points at leading `…`.
+  let sec_early = [Label::new(Location::new(0, early), "near")];
+  let diag_late = Diagnostic::new("t", Severity::Error, &message, Location::new(0, late1))
+    .with_primary_label("far")
+    .with_labels(&sec_early);
+  out.clear();
+  Terminal::plain()
+    .render(&diag_late, &inputs, &mut out)
+    .expect("writable");
+  let lines: Vec<&str> = out.lines().collect();
+  let idx = lines.iter().position(|l| l.starts_with("1 | ")).unwrap();
+  let src = &lines[idx]["1 | ".len()..];
+  let primary_mark = lines[idx + 1].strip_prefix("  | ").unwrap();
+  let secondary_mark = lines[idx + 2].strip_prefix("  | ").unwrap();
+  assert!(src.starts_with('…') && src.ends_with('…'));
+  assert!(displayed_cells(src) <= 140);
+  assert_aligned(src, primary_mark, "LATE1", '^', "primary late");
+  // Leading `…` is at cell 0.
+  assert!(
+    secondary_mark.starts_with("- "),
+    "expected secondary `-` at leading `…`, got {secondary_mark:?}"
+  );
+
+  // 3. Two clustered marks far along the line (`LATE1` and `LATE2`): both share one window.
+  let sec_late2 = [Label::new(Location::new(0, late2), "mate")];
+  let diag_cluster = Diagnostic::new("t", Severity::Error, &message, Location::new(0, late1))
+    .with_primary_label("first")
+    .with_labels(&sec_late2);
+  out.clear();
+  Terminal::plain()
+    .render(&diag_cluster, &inputs, &mut out)
+    .expect("writable");
+  let lines: Vec<&str> = out.lines().collect();
+  let idx = lines.iter().position(|l| l.starts_with("1 | ")).unwrap();
+  let src = &lines[idx]["1 | ".len()..];
+  let primary_mark = lines[idx + 1].strip_prefix("  | ").unwrap();
+  let secondary_mark = lines[idx + 2].strip_prefix("  | ").unwrap();
+  assert!(src.contains("LATE1") && src.contains("LATE2"));
+  assert!(displayed_cells(src) <= 140);
+  assert_aligned(src, primary_mark, "LATE1", '^', "clustered late1");
+  assert_aligned(src, secondary_mark, "LATE2", '-', "clustered late2");
+}
+
+#[test]
+fn mark_wider_than_the_window_covers_through_trailing_ellipsis() {
+  let token = format!("BEGIN{}END", "w".repeat(192));
+  let message = "huge token";
+
+  for (prefix, expect_left_elided) in [("", false), ("p".repeat(5_000).as_str(), true)] {
+    let text = format!("{prefix}{token}tail\n");
+    let start = prefix.len();
+    let span = Span::new(start, start + token.len());
+    let diagnostic = Diagnostic::new("t", Severity::Error, &message, Location::new(0, span));
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(40)
+      .render(&diagnostic, &[Input::new(Source::new(&text))], &mut out)
+      .expect("writable");
+    let (src, mark) = rustc_source_and_caret(&out);
+    assert_eq!(src.starts_with('…'), expect_left_elided, "{src:?}");
+    assert!(src.ends_with('…'), "expected trailing `…`: {src:?}");
+    assert!(
+      src.contains("BEGIN"),
+      "expected mark start visible: {src:?}"
+    );
+    assert!(
+      displayed_cells(src) <= 40,
+      "width {} exceeded 40: {src:?}",
+      displayed_cells(src)
+    );
+    let begin_col = cell_offset_of(src, "BEGIN");
+    let end_col = displayed_cells(src);
+    let first_caret = mark.find('^').expect("caret");
+    let caret_start = displayed_cells(&mark[..first_caret]);
+    let caret_len = u64::try_from(
+      mark[first_caret..]
+        .chars()
+        .take_while(|c| *c == '^')
+        .count(),
+    )
+    .expect("fits");
+    assert_eq!(
+      (caret_start, caret_start + caret_len),
+      (begin_col, end_col),
+      "over-wide mark should underline from BEGIN through trailing `…`\nsrc: {src:?}\nmark: {mark:?}"
+    );
+  }
+}
+
+#[test]
+fn wide_characters_emoji_and_tabs_stay_aligned_and_within_width_at_both_cuts() {
+  // Mixes 2-cell CJK, 2-cell ZWJ emoji, combining marks, and tabs on BOTH sides of `KEY` so
+  // sweeping widths forces cuts right across wide clusters and tab stops on both edges.
+  let prefix = "漢\t👩‍💻e\u{301}字\t中\t👩‍💻漢\t";
+  let suffix = "\t漢👩‍💻\t字e\u{301}\t中👩‍💻\t漢";
+  let text = format!("{prefix}KEY{suffix}\n");
+  let start = prefix.len();
+  let span = Span::new(start, start + 3);
+  let message = "wide cut";
+  let diagnostic = Diagnostic::new("t", Severity::Error, &message, Location::new(0, span));
+  let inputs = [Input::new(Source::new(&text))];
+
+  for tab_width in [4u64, 8u64] {
+    for width in 1..=45u64 {
+      let mut out = String::new();
+      Terminal::plain()
+        .with_tab_width(tab_width)
+        .with_width(width)
+        .render(&diagnostic, &inputs, &mut out)
+        .expect("writable");
+      let (src, mark) = rustc_source_and_caret(&out);
+      let drawn_cells = displayed_cells(src);
+      assert!(
+        drawn_cells <= width,
+        "tab={tab_width} width={width}: drew {drawn_cells} cells > {width}: {src:?}"
+      );
+      if width >= 5 {
+        // `…` + `KEY` + `…` = 5 cells, so `KEY` must fit whole and stay aligned cell-for-cell.
+        assert!(
+          src.contains("KEY"),
+          "tab={tab_width} width={width}: KEY missing from {src:?}"
+        );
+        assert_aligned(
+          src,
+          mark,
+          "KEY",
+          '^',
+          &format!("tab={tab_width} width={width}"),
+        );
+      }
+    }
+  }
+
+  // Verify near-end windowing (leading `…`, no trailing `…`) with tabs and wide chars at left cut.
+  let end_text = format!("{}漢\t👩‍💻\tEND\n", "中\t".repeat(40));
+  let end_pos = end_text.find("END").unwrap();
+  let end_diag = Diagnostic::new(
+    "t",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(end_pos, end_pos + 3)),
+  );
+  for width in 10..=30u64 {
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(width)
+      .render(&end_diag, &[Input::new(Source::new(&end_text))], &mut out)
+      .expect("writable");
+    let (src, mark) = rustc_source_and_caret(&out);
+    assert!(
+      src.starts_with('…'),
+      "width={width}: expected leading `…`: {src:?}"
+    );
+    assert!(
+      !src.ends_with('…'),
+      "width={width}: end fits so no trailing `…`: {src:?}"
+    );
+    assert!(displayed_cells(src) <= width);
+    assert_aligned(src, mark, "END", '^', &format!("end window width={width}"));
+  }
+
+  #[cfg(feature = "svg")]
+  {
+    let mut svg = String::new();
+    Terminal::plain()
+      .with_width(24)
+      .render_svg(&diagnostic, &inputs, &mut svg)
+      .expect("writable");
+    let joined = svg_rows(&svg).join("\n");
+    assert!(joined.contains("KEY"), "svg missing KEY:\n{joined}");
+    assert!(joined.contains('…'), "svg missing ellipsis:\n{joined}");
+  }
+}
+
+#[test]
+fn context_lines_work_across_styles_html_svg_and_boundaries() {
+  let text: String = (1..=15).map(|n| format!("line_{n:02}\n")).collect();
+  let source = Source::new(&text);
+  let line9 = source.line(9).unwrap().span();
+  let message = "context";
+  let diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, line9))
+    .with_primary_label("here");
+  let inputs = [Input::new(source).with_origin("ctx.txt")];
+
+  // Anchor on line 9 with before=2, after=2 shows lines 7..=11 and widens gutter to 2 digits.
+  for (name, terminal) in [
+    ("rustc", Terminal::plain().like_rustc()),
+    ("miette", Terminal::plain().like_miette()),
+    ("ariadne", Terminal::plain().like_ariadne()),
+    ("codespan", Terminal::plain().like_codespan()),
+  ] {
+    let mut out = String::new();
+    terminal
+      .with_context_lines(2, 2)
+      .render(&diag, &inputs, &mut out)
+      .expect("writable");
+    for n in 7..=11 {
+      assert!(
+        out.contains(&format!("line_{n:02}")),
+        "{name} missing line_{n:02}:\n{out}"
+      );
+    }
+    assert!(!out.contains("line_06"), "{name} drew line_06:\n{out}");
+    assert!(!out.contains("line_12"), "{name} drew line_12:\n{out}");
+    if name == "rustc" {
+      // Line 9 must be right-aligned to 2-digit gutter width because lines 10 and 11 are drawn.
+      assert!(
+        out.contains(" 9 | line_09"),
+        "gutter did not widen for line 10/11:\n{out}"
+      );
+      assert!(out.contains("11 | line_11"), "missing line 11:\n{out}");
+    }
+  }
+
+  #[cfg(feature = "svg")]
+  {
+    let mut svg = String::new();
+    Terminal::plain()
+      .with_context_lines(2, 2)
+      .render_svg(&diag, &inputs, &mut svg)
+      .expect("writable");
+    let joined = svg_rows(&svg).join("\n");
+    for n in 7..=11 {
+      assert!(
+        joined.contains(&format!("line_{n:02}")),
+        "svg missing line_{n:02}:\n{joined}"
+      );
+    }
+    assert!(!joined.contains("line_06") && !joined.contains("line_12"));
+  }
+
+  #[cfg(feature = "html")]
+  {
+    let mut html = String::new();
+    Html::new()
+      .with_context_lines(2, 2)
+      .render(&diag, &inputs, &mut html)
+      .expect("writable");
+    for n in 7..=11 {
+      assert!(
+        html.contains(&format!("line_{n:02}")),
+        "html missing line_{n:02}"
+      );
+    }
+    assert!(!html.contains("line_06") && !html.contains("line_12"));
+  }
+
+  // Boundary clamping at line 1, EOF, and `u64::MAX`, with both unindexed and indexed sources.
+  let mut storage = vec![0u32; LineIndex::count(&text)];
+  let index = LineIndex::build(&text, &mut storage).expect("builds");
+  for src in [source, Source::with_index(&text, index)] {
+    let mut out = String::new();
+    Terminal::plain()
+      .with_context_lines(u64::MAX, u64::MAX)
+      .render(&diag, &[Input::new(src)], &mut out)
+      .expect("writable");
+    for n in 1..=15 {
+      assert!(out.contains(&format!("line_{n:02}")), "missing line_{n:02}");
+    }
+    assert!(!out.contains("..."), "whole file shown so no gap:\n{out}");
+  }
+
+  // 1-line gap collapse: anchors on line 3 and line 7 with (1, 1) -> after=4, before=6,
+  // 1-line gap (line 5) collapses so lines 2..=8 are drawn whole with no `...`.
+  let line3 = source.line(3).unwrap().span();
+  let line7 = source.line(7).unwrap().span();
+  let line8 = source.line(8).unwrap().span();
+  let collapse_sec = [Label::new(Location::new(0, line7), "b")];
+  let collapse_diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, line3))
+    .with_primary_label("a")
+    .with_labels(&collapse_sec);
+  let mut collapsed = String::new();
+  Terminal::plain()
+    .with_context_lines(1, 1)
+    .render(&collapse_diag, &inputs, &mut collapsed)
+    .expect("writable");
+  for n in 2..=8 {
+    assert!(
+      collapsed.contains(&format!("line_{n:02}")),
+      "1-line gap should collapse, missing line_{n:02}:\n{collapsed}"
+    );
+  }
+  assert!(!collapsed.contains("..."), "unexpected gap:\n{collapsed}");
+
+  // Anchors on line 3 and line 8 with (1, 1) -> after=4, before=7, 2-line gap (5, 6) elides.
+  let gap_sec = [Label::new(Location::new(0, line8), "b")];
+  let gap_diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, line3))
+    .with_primary_label("a")
+    .with_labels(&gap_sec);
+  let mut gapped = String::new();
+  Terminal::plain()
+    .with_context_lines(1, 1)
+    .render(&gap_diag, &inputs, &mut gapped)
+    .expect("writable");
+  assert!(gapped.contains("line_04") && gapped.contains("line_07"));
+  assert!(!gapped.contains("line_05") && !gapped.contains("line_06"));
+  assert!(gapped.contains("..."), "expected gap row:\n{gapped}");
+
+  // Multi-line bracket (lines 2..=14) with context (2, 1):
+  // opening still keeps 3 lines after it (lines 3, 4, 5), gap elides 6..=11, closing shows 2
+  // context lines before it (12, 13) with connector `|` carried across the gap, plus 1 after (15).
+  let bracket = Span::new(
+    source.line(2).unwrap().span().start(),
+    source.line(14).unwrap().span().end(),
+  );
+  let bracket_diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, bracket))
+    .with_primary_label("span");
+  let mut bracket_out = String::new();
+  Terminal::plain()
+    .with_context_lines(2, 1)
+    .render(&bracket_diag, &inputs, &mut bracket_out)
+    .expect("writable");
+  for expected in [1, 2, 3, 4, 5, 12, 13, 14, 15] {
+    assert!(
+      bracket_out.contains(&format!("line_{expected:02}")),
+      "bracket missing line_{expected:02}:\n{bracket_out}"
+    );
+  }
+  for hidden in [6, 7, 8, 9, 10, 11] {
+    assert!(
+      !bracket_out.contains(&format!("line_{hidden:02}")),
+      "bracket unexpectedly showed line_{hidden:02}:\n{bracket_out}"
+    );
+  }
+  assert!(
+    bracket_out.contains("..."),
+    "missing bracket gap:\n{bracket_out}"
+  );
+  assert!(
+    bracket_out.contains("12 | | line_12") && bracket_out.contains("13 | | line_13"),
+    "connector bar missing on context lines before closing line:\n{bracket_out}"
+  );
+
+  // A context line longer than `width` is elided cleanly within `width`.
+  let long_ctx = format!("{}\nshort\n", "c".repeat(300));
+  let short_start = long_ctx.find("short").unwrap();
+  let ctx_diag = Diagnostic::new(
+    "t",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(short_start, short_start + 5)),
+  );
+  let mut ctx_out = String::new();
+  Terminal::plain()
+    .with_width(50)
+    .with_context_lines(1, 0)
+    .render(
+      &ctx_diag,
+      &[Input::new(Source::new(&long_ctx))],
+      &mut ctx_out,
+    )
+    .expect("writable");
+  let ctx_row = ctx_out
+    .lines()
+    .find(|line| line.starts_with("1 | "))
+    .expect("context line 1");
+  let ctx_src = &ctx_row["1 | ".len()..];
+  assert!(ctx_src.ends_with('…'));
+  assert!(displayed_cells(ctx_src) <= 50);
+}

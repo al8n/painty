@@ -612,3 +612,124 @@ fn indexed_rendering_is_identical_over_specimens_and_generated_texts() {
     assert_renders_match_with_index(&diagnostic, &text, &format!("generated case {case}"));
   }
 }
+
+#[test]
+fn the_two_renderers_draw_the_same_rows_with_context_lines() {
+  const LINES: usize = 24;
+  const CONTEXTS: [(u64, u64); 7] = [
+    (0, 0),
+    (1, 0),
+    (0, 2),
+    (1, 1),
+    (2, 3),
+    (4, 2),
+    (u64::MAX, u64::MAX),
+  ];
+
+  let mut checked = 0usize;
+  let mut failed: Vec<String> = Vec::new();
+  for ending in BREAKS {
+    let text = source_of(LINES, ending);
+    let mut storage = vec![0u32; LineIndex::count(&text)];
+    let index = LineIndex::build(&text, &mut storage).expect("source fits in u32");
+    let message = "context agreement";
+
+    let cases: [(&str, Span, Option<Span>); 6] = [
+      ("first line", Span::new(0, 2), None),
+      (
+        "last line",
+        Span::new(start_of(LINES, ending), end_of(LINES, ending)),
+        None,
+      ),
+      (
+        "middle single line",
+        Span::new(start_of(12, ending), end_of(12, ending)),
+        None,
+      ),
+      (
+        "two anchors 5 lines apart",
+        Span::new(start_of(5, ending), end_of(5, ending)),
+        Some(Span::new(start_of(10, ending), end_of(10, ending))),
+      ),
+      (
+        "two anchors 10 lines apart",
+        Span::new(start_of(4, ending), end_of(4, ending)),
+        Some(Span::new(start_of(14, ending), end_of(14, ending))),
+      ),
+      (
+        "long bracket with inner mark",
+        Span::new(start_of(3, ending), end_of(18, ending)),
+        Some(Span::new(start_of(11, ending), end_of(11, ending))),
+      ),
+    ];
+
+    for (name, primary, secondary) in cases {
+      let labels: Vec<Label<'_>> = secondary
+        .into_iter()
+        .map(|span| Label::new(Location::new(0, span), "second"))
+        .collect();
+      let diagnostic =
+        Diagnostic::new("code", Severity::Error, &message, Location::new(0, primary))
+          .with_primary_label("first")
+          .with_labels(&labels);
+
+      for (before, after) in CONTEXTS {
+        for indexed in [false, true] {
+          let source = if indexed {
+            Source::with_index(&text, index)
+          } else {
+            Source::new(&text)
+          };
+          let mut html = String::new();
+          Html::new()
+            .with_context_lines(before, after)
+            .render(
+              &diagnostic,
+              &[Input::new(source).with_origin("input")],
+              &mut html,
+            )
+            .expect("a `String` accepts everything");
+
+          let mut terminal = String::new();
+          Terminal::plain()
+            .with_context_lines(before, after)
+            .render(
+              &diagnostic,
+              &[TerminalInput::new(source).with_origin("input")],
+              &mut terminal,
+            )
+            .expect("a `String` accepts everything");
+
+          checked += 1;
+          let drawn = html_rows(&html);
+          let expected = terminal_rows(&terminal);
+
+          let mut lines: Vec<&String> = drawn.iter().filter(|row| *row != "...").collect();
+          let total = lines.len();
+          lines.sort();
+          lines.dedup();
+          if lines.len() != total {
+            failed.push(format!(
+              "{name} break={ending:?} ctx=({before},{after}) indexed={indexed}: duplicate line in \
+               {drawn:?}"
+            ));
+          }
+          if drawn != expected {
+            failed.push(format!(
+              "{name} break={ending:?} ctx=({before},{after}) indexed={indexed}: html {drawn:?} \
+               against terminal {expected:?}"
+            ));
+          }
+        }
+      }
+    }
+  }
+
+  assert_eq!(checked, BREAKS.len() * 6 * CONTEXTS.len() * 2);
+  assert!(
+    failed.is_empty(),
+    "{} of {checked} context points draw different rows:\n{}",
+    failed.len(),
+    failed.join("\n")
+  );
+}

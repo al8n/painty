@@ -484,6 +484,36 @@ impl<'a> Source<'a> {
     Some(line::scan(self.text, start, line.number() + 1))
   }
 
+  /// Returns the line before `line`, or `None` when `line` is the first line.
+  ///
+  /// Constant time with [`Source::with_index`]; linear in the length of the preceding line
+  /// otherwise. Used by context-line rendering to walk backward from an anchor without rescanning
+  /// from the top of the text.
+  #[cfg(any(feature = "terminal", feature = "html"))]
+  pub(crate) fn line_before(&self, line: Line<'a>) -> Option<Line<'a>> {
+    let prev_number = line.number().checked_sub(1)?;
+    if prev_number == 0 {
+      return None;
+    }
+    if self.index.is_some() {
+      return self.line(prev_number);
+    }
+    let next_start = line.span().start();
+    let bytes = self.text.as_bytes();
+    let line_break = line::break_before(bytes, 0, next_start)?;
+    let end = next_start.checked_sub(line_break.byte_len())?;
+    let mut start = end;
+    while start > 0 && line::break_before(bytes, 0, start).is_none() {
+      start -= 1;
+    }
+    Some(Line::from_parts(
+      prev_number,
+      start,
+      &self.text[start..end],
+      Some(line_break),
+    ))
+  }
+
   /// Returns the line and column `offset` lands on.
   ///
   /// Total: an offset past the end of the text answers the end of the text, and an offset inside a
