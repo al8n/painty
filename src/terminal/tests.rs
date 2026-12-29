@@ -1192,7 +1192,7 @@ fn a_ceiling_stops_the_walk_where_a_whole_unit_stops() {
 /// what makes the rejection falsifiable instead of merely asserted.
 type Placement = (&'static [(&'static str, u64)], &'static str);
 
-const PLACEMENTS: [Placement; 17] = [
+const PLACEMENTS: [Placement; 19] = [
   (
     &[("\u{2603}\u{fe0f}", 2), ("x", 1)],
     "an emoji-presentation snowman is two cells, not the one its base character measures",
@@ -1225,6 +1225,10 @@ const PLACEMENTS: [Placement; 17] = [
   (
     &[("\u{e01}\u{e33}", 2), ("x", 1)],
     "the vowel sign adds a cell to its base's cluster",
+  ),
+  (
+    &[("\u{ff76}\u{ff9e}", 2), ("x", 1)],
+    "halfwidth katakana voiced mark stays in its base's cluster and adds a cell of its own",
   ),
   (
     &[("\u{1100}\u{1161}\u{11a8}", 2), ("x", 1)],
@@ -1265,6 +1269,11 @@ const PLACEMENTS: [Placement; 17] = [
     "Khmer coeng is listed among those same string rules and AGREES on this data: it is one \
      cluster. The canary — the divergence set moves with Unicode versions, and this row is where \
      that shows up",
+  ),
+  (
+    &[("\u{16d63}\u{16d67}\u{16d67}", 1), ("x", 1)],
+    "Kirat Rai canonical equivalence is also a multi-character rule that AGREES on this data: it \
+     is one cluster of one cell",
   ),
   (
     &[("\u{1161}", 0), ("x", 1)],
@@ -1377,8 +1386,8 @@ fn a_unicode_data_update_must_re_derive_this_set() {
   // number to leave behind.
   assert_eq!(
     unicode_width::UNICODE_VERSION,
-    (17, 0, 0),
-    "the width tables moved to new Unicode data; the divergence set was surveyed against 17.0.0 and \
+    (18, 0, 0),
+    "the width tables moved to new Unicode data; the divergence set was surveyed against 18.0.0 and \
      has to be surveyed again before this number changes"
   );
 }
@@ -1423,7 +1432,7 @@ fn a_placement_unit_is_a_grapheme_cluster() {
 /// reclassify an input as agreeing and stay green — so each of these is pinned from both ends, and
 /// a change to one of THEM fails loudly with the input in hand.
 ///
-/// Six families, SURVEYED against Unicode 17 data rather than computed. What these rows establish
+/// Six families, SURVEYED against Unicode 18 data rather than computed. What these rows establish
 /// is the behaviour of the inputs in them; a seventh family arriving upstream is not something they
 /// can report, because nothing here goes looking for one. That gap is named rather than papered
 /// over: `a_unicode_data_update_must_re_derive_this_set` pins the event that would introduce one.

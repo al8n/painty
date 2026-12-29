@@ -670,7 +670,7 @@ pub(crate) struct Row {
 /// measurement — the exact shape of the two defects above — over a rule set `unicode-width`'s own
 /// documentation calls string-only exceptions that "may be tweaked in the future".
 ///
-/// Six families diverge on the Unicode 17 data both crates carry: Arabic lam-alef, Hebrew
+/// Six families diverge on the Unicode 18 data both crates carry: Arabic lam-alef, Hebrew
 /// alef-ZWJ-lamed, Buginese, Lisu, Old Turkic and Tifinagh. That list is a **survey result**, and
 /// the suite does not recompute it — which is worth stating exactly, because "the divergence set is
 /// pinned" is true of three different things to three different extents:

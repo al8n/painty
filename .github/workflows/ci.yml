@@ -144,8 +144,9 @@ jobs:
   # by accident. Pinning it means adding, renaming or re-wiring a feature fails here until the
   # design and the gate move together. It is also what keeps the `no-std` job's literal legs
   # complete: that job names the std-free feature points one per step, and a new one appearing
-  # without a leg would otherwise be covered by nothing. The same goes for the `no-tokora` job,
-  # whose "every configuration except the adapter's" list is a literal for the same reason.
+  # without a leg would otherwise be covered by nothing. The same goes for the `no-tokora` and
+  # `msrv` jobs, whose "every configuration except the adapter's" lists are literals for the same
+  # reason.
   #
   # THE PACKAGE COUNT. `cross`, `msrv`, `no-std`, `publish-dry-run` and the sanitizer script all
   # name `-p painty`. That is only as good as the claim that `painty` is the
@@ -170,7 +171,7 @@ jobs:
             echo "::error::painty's feature set has changed."
             echo "::error::want: $WANT"
             echo "::error::got:  $GOT"
-            echo "::error::the design fixes this set; update it there, then update this step, then check that the no-std and no-tokora jobs still name every feature point"
+            echo "::error::the design fixes this set; update it there, then update this step, then check that the msrv, no-std and no-tokora jobs still name every feature point"
             exit 1
           fi
       - name: painty is still the only publishable package
@@ -367,8 +368,11 @@ jobs:
               exit 1
               ;;
           esac
-      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --all-features --all-targets
-        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --all-features --all-targets
+      # The optional `tokora` feature pulls `tokora` 0.14, whose own MSRV is Rust 1.100. An
+      # optional dependency does not raise painty's own floor, so the MSRV leg leaves `tokora` out
+      # and checks every other feature; `tokora` is built and tested on stable in the other jobs.
+      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,terminal,html,model,svg --all-targets
+        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,terminal,html,model,svg --all-targets
 
   # ── Gate: no-std, on a bare-metal target ────────────────────────────────────
   #
