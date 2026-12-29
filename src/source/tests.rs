@@ -1,5 +1,7 @@
-use core::cell::Cell;
-use core::hash::{Hash, Hasher};
+use core::{
+  cell::Cell,
+  hash::{Hash, Hasher},
+};
 
 use super::{LineBreak, LineIndex, LineIndexError, Source};
 use crate::Span;
@@ -666,7 +668,7 @@ fn line_index_count_and_build_handle_all_breaks_and_errors() {
 
   // `check_text_len` accepts up to `u32::MAX` and rejects anything above it.
   if let Ok(max_u32) = usize::try_from(u32::MAX) {
-    assert_eq!(super::index::check_text_len(max_u32), Ok(()));
+    assert_eq!(super::index::check_text_len(max_u32), Ok(u32::MAX));
     if let Some(over) = max_u32.checked_add(1) {
       assert_eq!(
         super::index::check_text_len(over),
@@ -674,6 +676,13 @@ fn line_index_count_and_build_handle_all_breaks_and_errors() {
       );
     }
   }
+
+  // Indices built from different-length single-line texts record distinct lengths.
+  let mut short_buf = [0u32; 1];
+  let mut long_buf = [0u32; 1];
+  let short_idx = LineIndex::build("abc", &mut short_buf).expect("builds");
+  let long_idx = LineIndex::build("abcdef", &mut long_buf).expect("builds");
+  assert_ne!(short_idx, long_idx);
 
   // `Display` and `core::error::Error` work in both `no_std` and `std` builds.
   let errors: [&dyn core::error::Error; 2] = [
@@ -708,18 +717,212 @@ fn line_index_buf_matches_borrowed_line_index() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn source_with_index_refuses_non_line_starts_in_debug() {
-  // Each pair builds a valid `LineIndex` from `other` and hands it to `Source::with_index(text, ..)`
-  // where an entry in `other`'s index is NOT a line start of `text`.
-  let mismatched: [(&str, &str, &str); 4] = [
-    ("0123456789\nabc", "hi", "offset past end of text"),
+#[should_panic]
+fn source_with_index_refuses_missing_breaks_in_debug() {
+  let mut storage = std::vec![0u32; LineIndex::count("abc")];
+  let wrong = LineIndex::build("abc", &mut storage).expect("index builds");
+  let _ = Source::with_index("a\nb", wrong);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn mismatched_length_index_falls_back_to_exact_answers_in_release() {
+  let cases: [(&str, &str, &str); 8] = [
+    ("0123456789\nabc\ndef", "hi", "many offsets past end"),
+    (
+      "a\nb\nc",
+      "h\u{e9}llo",
+      "shorter index over multi-byte UTF-8",
+    ),
+    ("ab\ncd", "\u{1f3a8}", "longer index over astral emoji"),
+    ("a\nb", "a\r\nb", "shorter index over CRLF"),
+    ("a\nb", "abcdef", "shorter index over single line"),
+    (
+      "abcdef",
+      "a\nb\nc",
+      "longer single-line index over multi-line",
+    ),
+    ("a\nb\nc\nd", "", "non-empty index on empty text"),
+    ("hi", "a\nb\nc", "shorter single-line index over multi-line"),
+  ];
+
+  for (other, text, why) in cases {
+    assert_ne!(
+      other.len(),
+      text.len(),
+      "{why}: must have different lengths"
+    );
+    let mut storage = std::vec![0u32; LineIndex::count(other)];
+    let wrong = LineIndex::build(other, &mut storage).expect("index builds");
+    let indexed = Source::with_index(text, wrong);
+    let expected = Source::new(text);
+
+    assert_eq!(
+      indexed.line_count(),
+      expected.line_count(),
+      "{why}: line_count"
+    );
+    assert_eq!(indexed.line(0), None, "{why}: line 0");
+    assert_eq!(
+      indexed.line(expected.line_count() + 1),
+      None,
+      "{why}: past last line"
+    );
+    for number in 1..=expected.line_count() {
+      assert_eq!(
+        indexed.line(number),
+        expected.line(number),
+        "{why}: line {number}"
+      );
+    }
+
+    for offset in 0..=text.len() + 2 {
+      assert_eq!(
+        indexed.position(offset),
+        expected.position(offset),
+        "{why}: position({offset})"
+      );
+      assert_eq!(
+        indexed.line_at(offset),
+        expected.line_at(offset),
+        "{why}: line_at({offset})"
+      );
+      let span = Span::new(offset, offset.saturating_add(3));
+      let got_region = indexed.resolve(span);
+      let exp_region = expected.resolve(span);
+      assert_eq!(
+        got_region.span(),
+        exp_region.span(),
+        "{why}: resolve({span:?}).span"
+      );
+      assert_eq!(
+        got_region.start(),
+        exp_region.start(),
+        "{why}: resolve({span:?}).start"
+      );
+      assert_eq!(
+        got_region.end(),
+        exp_region.end(),
+        "{why}: resolve({span:?}).end"
+      );
+      assert_eq!(
+        got_region.line_count(),
+        exp_region.line_count(),
+        "{why}: resolve({span:?}).line_count"
+      );
+      assert_eq!(
+        got_region.text(),
+        exp_region.text(),
+        "{why}: resolve({span:?}).text"
+      );
+      let got_lines: std::vec::Vec<_> = got_region.lines().collect();
+      let exp_lines: std::vec::Vec<_> = exp_region.lines().collect();
+      assert_eq!(got_lines, exp_lines, "{why}: resolve({span:?}).lines");
+    }
+
+    #[cfg(any(feature = "terminal", feature = "html"))]
+    {
+      let lines: std::vec::Vec<_> = expected.lines().collect();
+      for line in lines {
+        assert_eq!(
+          indexed.line_after(line),
+          expected.line_after(line),
+          "{why}: line_after({})",
+          line.number()
+        );
+      }
+    }
+
+    #[cfg(feature = "terminal")]
+    {
+      let message = "mismatched length";
+      let diagnostic = crate::Diagnostic::new(
+        "test::mismatched_length",
+        crate::Severity::Error,
+        &message,
+        crate::Location::new(0, Span::new(0, text.len().min(4))),
+      )
+      .with_primary_label("here");
+      let mut got = std::string::String::new();
+      let mut exp = std::string::String::new();
+      crate::terminal::Terminal::plain()
+        .render(&diagnostic, &[crate::Input::new(indexed)], &mut got)
+        .expect("a String accepts everything");
+      crate::terminal::Terminal::plain()
+        .render(&diagnostic, &[crate::Input::new(expected)], &mut exp)
+        .expect("a String accepts everything");
+      assert_eq!(got, exp, "{why}: terminal render");
+
+      #[cfg(feature = "svg")]
+      {
+        let mut got_svg = std::string::String::new();
+        let mut exp_svg = std::string::String::new();
+        crate::terminal::Terminal::plain()
+          .render_svg(&diagnostic, &[crate::Input::new(indexed)], &mut got_svg)
+          .expect("a String accepts everything");
+        crate::terminal::Terminal::plain()
+          .render_svg(&diagnostic, &[crate::Input::new(expected)], &mut exp_svg)
+          .expect("a String accepts everything");
+        assert_eq!(got_svg, exp_svg, "{why}: svg render");
+      }
+    }
+
+    #[cfg(feature = "html")]
+    {
+      let message = "mismatched length";
+      let diagnostic = crate::Diagnostic::new(
+        "test::mismatched_length",
+        crate::Severity::Error,
+        &message,
+        crate::Location::new(0, Span::new(0, text.len().min(4))),
+      )
+      .with_primary_label("here");
+      let mut got = std::string::String::new();
+      let mut exp = std::string::String::new();
+      crate::html::Html::new()
+        .render(&diagnostic, &[crate::Input::new(indexed)], &mut got)
+        .expect("a String accepts everything");
+      crate::html::Html::new()
+        .render(&diagnostic, &[crate::Input::new(expected)], &mut exp)
+        .expect("a String accepts everything");
+      assert_eq!(got, exp, "{why}: html render");
+    }
+  }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn source_with_index_refuses_mismatched_indices_in_debug() {
+  // Covers different-length texts, same-length texts with invalid line-start offsets, and
+  // same-length texts with missing line breaks so every debug check is exercised directly.
+  let mismatched: [(&str, &str, &str); 7] = [
+    (
+      "0123456789\nabc",
+      "hi",
+      "different length with offset past end",
+    ),
+    ("hi", "hello", "different length with single line start 0"),
+    ("abc", "a\nb", "same length with missing line break"),
+    (
+      "a\nbcd",
+      "a\nb\nc",
+      "same length with strict subset of breaks",
+    ),
+    (
+      "a\nb\ncd",
+      "h\u{e9}llo",
+      "same length with offset inside a multi-byte UTF-8 character",
+    ),
+    (
+      "a\nbc",
+      "a\r\nb",
+      "same length with offset splitting a CRLF",
+    ),
     (
       "a\nb",
-      "h\u{e9}llo",
-      "offset inside a multi-byte UTF-8 character",
+      "abc",
+      "same length with offset on a char boundary inside a line",
     ),
-    ("a\nb", "a\r\nb", "offset splitting a CRLF"),
-    ("a\nb", "abcdef", "offset on a char boundary inside a line"),
   ];
 
   for (other, text, why) in mismatched {
@@ -817,17 +1020,37 @@ fn assert_mismatched_source_is_safe(source: Source<'_>, why: &str) {
 
 #[test]
 fn wrong_index_never_panics_or_splits_utf8_on_lookup_or_render() {
+  // Same-length mismatched pairs pass `Source::with_index`'s length guard in release builds,
+  // exercising the release clamping path across UTF-8 multi-byte characters, astral code points,
+  // CRLF breaks, missing breaks, and extra breaks.
   let cases: [(&str, &str, &str); 7] = [
-    ("0123456789\nabc\ndef", "hi", "many offsets past end"),
-    ("a\nb\nc", "h\u{e9}llo", "offset mid 2-byte UTF-8"),
-    ("ab\ncd", "\u{1f3a8}", "offset mid 4-byte astral emoji"),
-    ("a\nb", "a\r\nb", "offset splitting CRLF"),
-    ("a\nb", "abcdef", "offset inside line"),
-    ("abcdef", "a\nb\nc", "shorter index omitting breaks"),
-    ("a\nb\nc\nd", "", "non-empty index on empty text"),
+    ("abc", "a\nb", "same length, missing break"),
+    ("a\nb", "abc", "same length, extra break inside line"),
+    (
+      "a\nb\ncd",
+      "h\u{e9}llo",
+      "same length, offset mid 2-byte UTF-8",
+    ),
+    (
+      "a\nbc",
+      "\u{1f3a8}",
+      "same length, offset mid 4-byte astral emoji",
+    ),
+    ("a\nbc", "a\r\nb", "same length, offset splitting CRLF"),
+    (
+      "\n\n\n\n\n",
+      "h\u{e9}ll",
+      "same length, every byte a break over multi-byte UTF-8",
+    ),
+    (
+      "a\nb\nc\nd\ne",
+      "\u{65e5}\u{672c}\u{8a9e}",
+      "same length, offsets inside 3-byte CJK characters",
+    ),
   ];
 
   for (other, text, why) in cases {
+    assert_eq!(other.len(), text.len(), "{why}: must be same length");
     let mut storage = std::vec![0u32; LineIndex::count(other)];
     let wrong = LineIndex::build(other, &mut storage).expect("index builds");
 
