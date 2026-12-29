@@ -186,7 +186,7 @@ image.
 ## Rendering tokora diagnostics
 
 With the `tokora` feature, `painty::tokora::adapt` reads a `&dyn tokora::diagnostic::Diagnose`
-(tokora 0.13) into a `Diagnostic`, so any front end whose errors implement that contract renders
+(tokora 0.14) into a `Diagnostic`, so any front end whose errors implement that contract renders
 through the same renderers. `painty` allocates nothing, so the labels and the result path land in
 buffers you supply, usually arrays on the stack.
 
@@ -326,7 +326,7 @@ them: the crate is `no_std` and dependency-free until a caller asks for somethin
 
 `terminal` takes `unicode-width` for display width and `unicode-segmentation` for UAX #29 grapheme
 clusters, because owning a Unicode table means owning a class of alignment bug for no gain. Both are
-pinned exactly, since the two releases carry the same Unicode data (17.0.0) that the placement tests
+pinned exactly, since the two releases carry the same Unicode data (18.0.0) that the placement tests
 were surveyed against, so `terminal` constrains their versions in your dependency graph. `anstyle`
 writes the SGR escape sequences.
 
@@ -362,7 +362,7 @@ can implement them.
 
 So painty promises exact cell alignment on a grapheme-aware terminal, and declines four things:
 
-- agreement with whole-string width: six families differ on Unicode 17 data, each pinned in the
+- agreement with whole-string width: six families differ on Unicode 18 data, each pinned in the
   tests at both values;
 - visual alignment under bidi reordering, since columns are logical;
 - font shaping: underlining half a ligature marks half the span, because those are two addressable
@@ -372,9 +372,11 @@ So painty promises exact cell alignment on a grapheme-aware terminal, and declin
 
 ## Minimum supported Rust version
 
-`1.95`, matching `tokora`, whose diagnostic contract the optional adapter reads. The `msrv` CI job
-reads `rust-version` out of `Cargo.toml` rather than hardcoding a toolchain, so the declared and
-tested values cannot drift. Raising the floor is not treated as a breaking change.
+`1.95`. The optional `tokora` feature depends on `tokora` 0.14, which requires Rust `1.100`; an
+optional dependency does not raise `painty`'s own floor, so the `msrv` CI job checks every feature
+except `tokora` on `1.95`. The job reads `rust-version` out of `Cargo.toml` rather than hardcoding
+a toolchain, so the declared and tested values cannot drift. Raising the floor is not treated as a
+breaking change.
 
 ## License
 
