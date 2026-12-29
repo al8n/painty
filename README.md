@@ -186,7 +186,7 @@ image.
 ## Rendering tokora diagnostics
 
 With the `tokora` feature, `painty::tokora::adapt` reads a `&dyn tokora::diagnostic::Diagnose`
-(tokora 0.13) into a `Diagnostic`, so any front end whose errors implement that contract renders
+(tokora 0.14) into a `Diagnostic`, so any front end whose errors implement that contract renders
 through the same renderers. `painty` allocates nothing, so the labels and the result path land in
 buffers you supply, usually arrays on the stack.
 
@@ -372,9 +372,11 @@ So painty promises exact cell alignment on a grapheme-aware terminal, and declin
 
 ## Minimum supported Rust version
 
-`1.95`, matching `tokora`, whose diagnostic contract the optional adapter reads. The `msrv` CI job
-reads `rust-version` out of `Cargo.toml` rather than hardcoding a toolchain, so the declared and
-tested values cannot drift. Raising the floor is not treated as a breaking change.
+`1.95`. The optional `tokora` feature depends on `tokora` 0.14, which requires Rust `1.100`; an
+optional dependency does not raise `painty`'s own floor, so the `msrv` CI job checks every feature
+except `tokora` on `1.95`. The job reads `rust-version` out of `Cargo.toml` rather than hardcoding
+a toolchain, so the declared and tested values cannot drift. Raising the floor is not treated as a
+breaking change.
 
 ## License
 

@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- The `tokora` adapter reads tokora 0.13, whose label phrases, primary label and help line are
+- The `tokora` adapter reads tokora 0.14, whose label phrases, primary label and help line are
   borrowed from the diagnostic: `From<tokora::diagnostic::Label<'a>>` for `Label<'a>` replaces
   `From<tokora::diagnostic::Label>` for `Label<'static>`, and a phrase a diagnostic composed,
   such as "expected `HashSet<String>`", reaches the view like a literal one. Breaking for a
-  caller with the `tokora` feature on, whose errors must implement tokora 0.13's `Diagnose`.
+  caller with the `tokora` feature on, whose errors must implement tokora 0.14's `Diagnose`,
+  which requires Rust 1.100 (`painty` itself remains on Rust 1.95).
 
 ## 0.0.0 - 2026-10-30
 
