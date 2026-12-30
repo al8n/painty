@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 
 #[cfg(feature = "terminal")]
 use crate::Span;
-use crate::{Edit, Input, Line, Source, elide, source::Walk};
+use crate::{Edit, Input, Line, Source, Suggestion, elide, source::Walk};
 
 /// Compares two edits in canonical suggestion order: `(source, start, end, caller_index)`.
 #[inline]
@@ -80,8 +80,12 @@ pub(crate) fn next_input(edits: &[Edit<'_>], after_first: Option<usize>) -> Opti
   None
 }
 
-/// Returns whether every edit in `edits` fits `inputs` without clamping and without overlap.
+/// Returns whether `edits` is within [`Suggestion::max_edits`] and every edit fits `inputs`
+/// without clamping and without overlap.
 pub(crate) fn fits(edits: &[Edit<'_>], inputs: &[Input<'_>]) -> bool {
+  if edits.len() > Suggestion::max_edits() {
+    return false;
+  }
   if edits.is_empty() {
     return true;
   }
@@ -216,6 +220,7 @@ impl<'a> Hunk<'a> {
   }
 
   /// Visits every edit belonging to this hunk in canonical order.
+  #[cfg(feature = "terminal")]
   pub(crate) fn for_each_edit(&self, mut visit: impl FnMut(Edit<'a>)) {
     let mut current = Some(self.first_edit);
     for _ in 0..self.edit_count {
@@ -251,14 +256,14 @@ impl<'a> Hunk<'a> {
   /// Returns whether any non-empty edit in this hunk removes any byte overlapping `start..end`.
   #[cfg(feature = "terminal")]
   pub(crate) fn is_removed(&self, start: usize, end: usize) -> bool {
-    let mut found = false;
-    self.for_each_edit(|edit| {
-      let span = edit.span();
-      if !span.is_empty() && span.start() < end && span.end() > start {
-        found = true;
-      }
-    });
-    found
+    self.edits.iter().any(|edit| {
+      usize::try_from(edit.source()).ok() == Some(self.source_idx)
+        && !edit.span().is_empty()
+        && edit.span().start() >= self.old_start
+        && edit.span().end() <= self.old_end
+        && edit.span().start() < end
+        && edit.span().end() > start
+    })
   }
 
   /// Streams `line.text()` as coalesced unchanged and removed segments.
@@ -310,10 +315,13 @@ impl<'a> Iterator for OldSegments<'a> {
     // Find the earliest non-empty removal span overlapping `self.pos..self.end`.
     let mut covering_end: Option<usize> = None;
     let mut next_removal_start: Option<usize> = None;
-    self.hunk.for_each_edit(|edit| {
+    for edit in self.hunk.edits {
+      if usize::try_from(edit.source()).ok() != Some(self.hunk.source_idx) {
+        continue;
+      }
       let span = edit.span();
       if span.is_empty() || span.end() <= self.pos || span.start() >= self.end {
-        return;
+        continue;
       }
       if span.start() <= self.pos {
         let end = span.end().min(self.end);
@@ -322,18 +330,21 @@ impl<'a> Iterator for OldSegments<'a> {
         let start = span.start();
         next_removal_start = Some(next_removal_start.map_or(start, |prev| prev.min(start)));
       }
-    });
+    }
 
     if let Some(mut run_end) = covering_end {
       // Extend through any touching removal edits so adjacent deletions stay one `<del>`.
       loop {
         let mut extended = run_end;
-        self.hunk.for_each_edit(|edit| {
+        for edit in self.hunk.edits {
+          if usize::try_from(edit.source()).ok() != Some(self.hunk.source_idx) {
+            continue;
+          }
           let span = edit.span();
           if !span.is_empty() && span.start() <= run_end && span.end() > extended {
             extended = span.end().min(self.end);
           }
-        });
+        }
         if extended == run_end {
           break;
         }

@@ -99,7 +99,7 @@
 
 use painty::{
   Ansi16, Color, Diagnostic, Edit, Line, LineBreak, LineIndex, LineIndexError, Location,
-  PathSegment, Position, Region, RegionLine, Source, Span,
+  PathSegment, Position, Region, RegionLine, Source, Span, Suggestion,
 };
 use syn::{
   Item, Type, Visibility,
@@ -810,6 +810,7 @@ fn pin<'a>(_witness: &'a ()) {
 
   let _: fn() -> Count = Diagnostic::max_related_depth;
   let _: fn() -> Count = Diagnostic::max_related;
+  let _: fn() -> Count = Suggestion::max_edits;
 
   let _: fn(Count, Count) -> Span = Span::new;
   let _: fn(Count) -> Span = Span::empty;

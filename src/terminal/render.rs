@@ -15,7 +15,7 @@ use super::{
   paint::{Ansi, Indented, Painter, Surface},
   present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Standing, Wall},
   rustc::Rustc,
-  width::{Budget, Focus, Mark, Row, units_from, write_unit},
+  width::{Budget, Focus, Mark, Row, TabWidth, units_from, write_unit},
 };
 #[cfg(test)]
 use crate::RegionLine;
@@ -538,7 +538,7 @@ pub(super) struct Block<'a> {
 pub struct Terminal<P> {
   palette: P,
   capability: ColorCapability,
-  tab_width: u64,
+  tab_width: TabWidth,
   width: u64,
   context_before: u64,
   context_after: u64,
@@ -591,7 +591,7 @@ impl Terminal<Theme> {
     Self {
       palette: Theme::new(),
       capability: ColorCapability::None,
-      tab_width: LineCells::default_tab_width(),
+      tab_width: TabWidth::default(),
       width: Self::default_width(),
       context_before: 0,
       context_after: 0,
@@ -610,7 +610,7 @@ impl<P: Palette> Terminal<P> {
     Self {
       palette,
       capability: ColorCapability::None,
-      tab_width: LineCells::default_tab_width(),
+      tab_width: TabWidth::default(),
       width: Self::default_width(),
       context_before: 0,
       context_after: 0,
@@ -711,10 +711,10 @@ impl<P: Palette> Terminal<P> {
     self
   }
 
-  /// Sets the distance between tab stops.
+  /// Sets the distance between tab stops, clamped to `1..=`[`LineCells::max_tab_width`].
   #[must_use]
   pub fn with_tab_width(mut self, tab_width: u64) -> Self {
-    self.tab_width = tab_width;
+    self.tab_width = TabWidth::clamp(tab_width);
     self
   }
 
@@ -1817,34 +1817,46 @@ impl SuggestionEmitter<'_> {
       return Ok(());
     }
 
-    let any_marked = units_from(drawn, self.measure.tab_width, row.start_column)
-      .any(|unit| unit.cells > 0 && hunk.is_removed(abs_base + unit.start, abs_base + unit.end));
+    let any_marked = self.marks.iter().any(|mark| {
+      let cols = mark.columns();
+      cols.start < cols.end
+    });
     if !any_marked {
       return Ok(());
     }
 
     self.style.suggestion_marker_field(paint, self.gutter)?;
-    let mut pending_spaces = u64::from(row.left_elided);
-    let mut pending_marks = 0u64;
-    for unit in units_from(drawn, self.measure.tab_width, row.start_column) {
-      if hunk.is_removed(abs_base + unit.start, abs_base + unit.end) {
-        if unit.cells > 0 {
-          if pending_marks == 0 && pending_spaces > 0 {
-            paint.pad(pending_spaces)?;
-            pending_spaces = 0;
+    // Take placed columns directly from `place_marks` (including marks placed on leading or
+    // trailing `…`), merging adjacent or overlapping ranges in ascending source order.
+    let mut cursor = 1u64;
+    let mut run: Option<(u64, u64)> = None;
+    for mark in self.marks.iter() {
+      let cols = mark.columns();
+      if cols.start >= cols.end {
+        continue;
+      }
+      match run {
+        Some((start, end)) if cols.start <= end => {
+          run = Some((start, end.max(cols.end)));
+        }
+        Some((start, end)) => {
+          if start > cursor {
+            paint.pad(start - cursor)?;
           }
-          pending_marks += unit.cells;
+          write_marker_run(paint, Role::Deletion, '-', end - start)?;
+          cursor = end;
+          run = Some((cols.start, cols.end));
         }
-      } else {
-        if pending_marks > 0 {
-          write_marker_run(paint, Role::Deletion, '-', pending_marks)?;
-          pending_marks = 0;
+        None => {
+          run = Some((cols.start, cols.end));
         }
-        pending_spaces += unit.cells;
       }
     }
-    if pending_marks > 0 {
-      write_marker_run(paint, Role::Deletion, '-', pending_marks)?;
+    if let Some((start, end)) = run {
+      if start > cursor {
+        paint.pad(start - cursor)?;
+      }
+      write_marker_run(paint, Role::Deletion, '-', end - start)?;
     }
     paint.newline()
   }
@@ -1986,7 +1998,7 @@ struct NewRowSpec<'a> {
 #[derive(Clone, Copy)]
 struct NewRowWindow {
   cut_abs: Option<usize>,
-  tab_width: u64,
+  tab_width: TabWidth,
   start_col: u64,
   content_limit: u64,
   byte_cap: usize,
@@ -2111,14 +2123,14 @@ struct BuildConfig {
 /// budget is a caret placed against a row nobody drew.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Measure {
-  pub(super) tab_width: u64,
+  pub(super) tab_width: TabWidth,
   pub(super) budget: Budget,
 }
 
 impl Measure {
   /// One line, as this render measures it.
   pub(super) const fn cells<'a>(&self, line: Line<'a>) -> LineCells<'a> {
-    LineCells::new(line, self.tab_width)
+    LineCells::from_clamped(line, self.tab_width)
   }
 }
 
@@ -2202,7 +2214,10 @@ impl Plan {
     related::walk(diagnostic, config.related_depth, |event| match event {
       related::Event::Enter(current, _) => {
         for suggestion in current.suggestions() {
-          max_suggest_edits = max_suggest_edits.max(suggestion.edits().len());
+          let len = suggestion.edits().len();
+          if len <= crate::Suggestion::max_edits() {
+            max_suggest_edits = max_suggest_edits.max(len);
+          }
         }
         self.build_one(current, inputs, config)
       }

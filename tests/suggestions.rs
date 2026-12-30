@@ -3,7 +3,7 @@
 use painty::{
   Diagnostic, Edit, Input, Location, Note, Severity, Source, Span, Suggestion,
   html::Html,
-  terminal::{ColorCapability, Terminal},
+  terminal::{ColorCapability, LineCells, Terminal},
 };
 
 const MAIN: &str = concat!(
@@ -1584,4 +1584,253 @@ fn no_suggestion_draws_more_rows_than_its_edits_and_its_replacements_pay_for() {
   let html = render_html(&diag, &inputs);
   assert_eq!(html.matches("painty-removed").count(), 5);
   assert_eq!(html.matches("painty-elision").count(), 1);
+}
+
+#[test]
+fn tab_width_is_clamped_consistently_across_labels_and_suggestions() {
+  let max = LineCells::max_tab_width();
+  let text = "\talpha\tbeta\n";
+  let source = Source::new(text);
+  let inputs = [Input::new(source).with_origin("tabs.txt")];
+
+  let form_a_edits = [Edit::new(0, Span::empty(7), "\tnew")];
+  let form_a_suggestions = [Suggestion::new("insert with tab", &form_a_edits)];
+
+  let form_b_edits = [Edit::new(0, Span::new(7, 11), "")];
+  let form_b_suggestions = [Suggestion::new("remove after tab", &form_b_edits)];
+
+  let form_c_edits = [Edit::new(0, Span::new(7, 11), "gamma\tdelta")];
+  let form_c_suggestions = [Suggestion::new("replace with tab", &form_c_edits)];
+
+  let msg = "tab width check";
+  let cases: [(&str, Diagnostic<'_>); 4] = [
+    (
+      "label",
+      Diagnostic::new(
+        "E001",
+        Severity::Error,
+        &msg,
+        Location::new(0, Span::new(7, 11)),
+      )
+      .with_primary_label("here"),
+    ),
+    ("form_a", plain_diag(&form_a_suggestions)),
+    ("form_b", plain_diag(&form_b_suggestions)),
+    ("form_c", plain_diag(&form_c_suggestions)),
+  ];
+
+  let style_builders: [(&str, fn() -> Terminal<painty::Theme>); 4] = [
+    ("rustc", || Terminal::plain().like_rustc()),
+    ("miette", || Terminal::plain().like_miette()),
+    ("ariadne", || Terminal::plain().like_ariadne()),
+    ("codespan", || Terminal::plain().like_codespan()),
+  ];
+
+  for (case_name, diag) in &cases {
+    for (style_name, make_term) in style_builders {
+      for width in [Terminal::<painty::Theme>::default_width(), 20] {
+        let render_text = |tab_width: u64| -> String {
+          let mut out = String::new();
+          make_term()
+            .with_tab_width(tab_width)
+            .with_width(width)
+            .render(diag, &inputs, &mut out)
+            .expect("terminal render");
+          out
+        };
+
+        let at_0 = render_text(0);
+        let at_1 = render_text(1);
+        assert_eq!(
+          at_0, at_1,
+          "tab_width 0 must match 1 ({case_name}, {style_name}, width={width})"
+        );
+
+        let at_max = render_text(max);
+        let at_max_plus_1 = render_text(max + 1);
+        let at_u64_max = render_text(u64::MAX);
+        assert_eq!(
+          at_max_plus_1, at_max,
+          "tab_width max+1 must match max ({case_name}, {style_name}, width={width})"
+        );
+        assert_eq!(
+          at_u64_max, at_max,
+          "tab_width u64::MAX must match max ({case_name}, {style_name}, width={width})"
+        );
+
+        #[cfg(feature = "svg")]
+        {
+          let render_svg = |tab_width: u64| -> String {
+            let mut out = String::new();
+            make_term()
+              .with_tab_width(tab_width)
+              .with_width(width)
+              .render_svg(diag, &inputs, &mut out)
+              .expect("svg render");
+            out
+          };
+
+          let svg_0 = render_svg(0);
+          let svg_1 = render_svg(1);
+          assert_eq!(
+            svg_0, svg_1,
+            "SVG tab_width 0 must match 1 ({case_name}, {style_name}, width={width})"
+          );
+
+          let svg_max = render_svg(max);
+          let svg_max_plus_1 = render_svg(max + 1);
+          let svg_u64_max = render_svg(u64::MAX);
+          assert_eq!(
+            svg_max_plus_1, svg_max,
+            "SVG tab_width max+1 must match max ({case_name}, {style_name}, width={width})"
+          );
+          assert_eq!(
+            svg_u64_max, svg_max,
+            "SVG tab_width u64::MAX must match max ({case_name}, {style_name}, width={width})"
+          );
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn form_b_marks_placed_on_elision_ellipsis() {
+  let text = "abcdef";
+  let inputs = [Input::new(Source::new(text)).with_origin("x.txt")];
+  let edits = [
+    Edit::new(0, Span::new(0, 1), ""),
+    Edit::new(0, Span::new(5, 6), ""),
+  ];
+  let suggestions = [Suggestion::new("drop ends", &edits)];
+  let diag = plain_diag(&suggestions);
+
+  let mut rustc_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&diag, &inputs, &mut rustc_out)
+    .expect("rustc render");
+  assert_eq!(
+    body_after_header(&rustc_out),
+    concat!(
+      "  = help: drop ends\n",
+      " --> x.txt:1:1\n",
+      "  |\n",
+      "1 | abc…\n",
+      "  | -  -\n",
+      "  |\n",
+    )
+  );
+
+  // Every terminal style draws `-  -` under `abc…`.
+  for term in [
+    Terminal::plain().like_rustc().with_width(4),
+    Terminal::plain().like_miette().with_width(4),
+    Terminal::plain().like_ariadne().with_width(4),
+    Terminal::plain().like_codespan().with_width(4),
+  ] {
+    let mut out = String::new();
+    term.render(&diag, &inputs, &mut out).expect("render");
+    assert!(
+      out.contains("abc…") && out.contains("-  -"),
+      "expected `abc…` and `-  -`, got:\n{out}"
+    );
+  }
+
+  // Multiple removals past the right cut merge cleanly onto the single `…` cell.
+  let merged_edits = [
+    Edit::new(0, Span::new(0, 1), ""),
+    Edit::new(0, Span::new(4, 5), ""),
+    Edit::new(0, Span::new(5, 6), ""),
+  ];
+  let merged_suggestions = [Suggestion::new("drop ends", &merged_edits)];
+  let merged_diag = plain_diag(&merged_suggestions);
+  let mut merged_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&merged_diag, &inputs, &mut merged_out)
+    .expect("rustc render");
+  assert_eq!(
+    body_after_header(&merged_out),
+    concat!(
+      "  = help: drop ends\n",
+      " --> x.txt:1:1\n",
+      "  |\n",
+      "1 | abc…\n",
+      "  | -  -\n",
+      "  |\n",
+    )
+  );
+
+  // A removal after a left-elided prefix anchors on the left `…` as well.
+  let long = "abcdefghijkl";
+  let long_inputs = [Input::new(Source::new(long)).with_origin("x.txt")];
+  // First edit is at the end (anchor for the window), second is at the start (before left cut):
+  // canonical order puts `0..1` first as anchor, so anchor `8..9` as the single edit on a line
+  // preceded by a wide prefix via a single-edit removal at `8..9` plus a second at `11..12`.
+  let right_only_edits = [
+    Edit::new(0, Span::new(8, 9), ""),
+    Edit::new(0, Span::new(11, 12), ""),
+  ];
+  let right_only_suggestions = [Suggestion::new("drop tail", &right_only_edits)];
+  let right_only_diag = plain_diag(&right_only_suggestions);
+  let mut right_only_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&right_only_diag, &long_inputs, &mut right_only_out)
+    .expect("rustc render");
+  assert!(
+    right_only_out.contains("1 | …ij…\n") && right_only_out.contains("  |  - -\n"),
+    "expected left- and right-elided Form B row with `-` on trailing `…`, got:\n{right_only_out}"
+  );
+}
+
+#[test]
+fn a_suggestion_past_max_edits_is_message_alone() {
+  let limit = Suggestion::max_edits();
+  assert_eq!(limit, 1_024);
+
+  let text = "a ".repeat(limit + 1);
+  let inputs = [Input::new(Source::new(&text)).with_origin("many.txt")];
+  let edits: Vec<Edit<'_>> = (0..=limit)
+    .map(|i| Edit::new(0, Span::new(i * 2, i * 2 + 1), "b"))
+    .collect();
+
+  // Exactly `Suggestion::max_edits()` edits still fits and renders a block.
+  let at_limit = [Suggestion::new("at limit", &edits[..limit])];
+  let diag_ok = plain_diag(&at_limit);
+  let out_ok = render_rustc(&diag_ok, &inputs);
+  assert!(
+    out_ok.contains("--> many.txt:1:1"),
+    "suggestion at max_edits must render its block:\n{out_ok}"
+  );
+  let html_ok = render_html(&diag_ok, &inputs);
+  assert!(
+    html_ok.contains("painty-block"),
+    "HTML suggestion at max_edits must render its block"
+  );
+
+  // `Suggestion::max_edits() + 1` edits does not fit and renders message alone in every output.
+  let over_limit = [Suggestion::new("too many edits", &edits)];
+  let diag_over = plain_diag(&over_limit);
+  for term in [
+    Terminal::plain().like_rustc(),
+    Terminal::plain().like_miette(),
+    Terminal::plain().like_ariadne(),
+    Terminal::plain().like_codespan(),
+  ] {
+    let mut out = String::new();
+    term
+      .render(&diag_over, &inputs, &mut out)
+      .expect("terminal render");
+    assert!(
+      out.contains("too many edits") && !out.contains("many.txt"),
+      "over-limit suggestion must draw message alone:\n{out}"
+    );
+  }
+  let html_over = render_html(&diag_over, &inputs);
+  assert!(
+    html_over.contains("too many edits") && !html_over.contains("painty-block"),
+    "over-limit HTML suggestion must draw message alone:\n{html_over}"
+  );
 }
