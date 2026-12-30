@@ -3,8 +3,9 @@ use core::{
   fmt,
   panic::{RefUnwindSafe, UnwindSafe},
 };
-
-use std::collections::BinaryHeap;
+#[cfg(feature = "svg")]
+use std::string::String;
+use std::vec::Vec;
 
 use super::{
   ColorCapability, LineCells,
@@ -16,29 +17,335 @@ use super::{
   rustc::Rustc,
   width::{Budget, Focus, Mark},
 };
+#[cfg(test)]
+use crate::RegionLine;
 use crate::{
-  Diagnostic, Input, Line, Palette, RegionLine, Role, Span, Theme, elide,
-  source::{Opening, Walk},
+  Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide,
+  source::Walk,
 };
 
-/// One position a diagnostic named that this render can actually draw.
-///
-/// Built once, before anything is resolved, so that the two orders this needs — ascending offsets
-/// to resolve in, and the caller's own to draw in — are both available without asking the
-/// diagnostic twice. `at` is the caller's order, and it is the only thing that survives the sort.
-///
-/// `input` is the INDEX into the list the caller passed, not the `Location::source` it came from.
-/// The two are the same number, and the index is the one this layer owns: rule 5 of
-/// [the numeric widths](crate#numeric-widths) makes it a `usize`, where spelling a `u32` here would
-/// be declaring a ceiling that is `Location`'s to declare and not this file's.
+/// Lifetime-free description of one resolved [`Line`], reconstructed in O(1) against its
+/// [`Source`] during emission.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Drawable<'a> {
-  pub(super) at: usize,
-  pub(super) input: usize,
-  pub(super) from: Input<'a>,
-  pub(super) span: Span,
-  pub(super) text: Option<&'a str>,
-  pub(super) primary: bool,
+struct LineRecord {
+  number: u64,
+  span: Span,
+  line_break: Option<LineBreak>,
+}
+
+impl LineRecord {
+  #[inline]
+  const fn of(line: Line<'_>) -> Self {
+    Self {
+      number: line.number(),
+      span: line.span(),
+      line_break: line.line_break(),
+    }
+  }
+
+  #[inline]
+  fn resolve<'a>(self, source: Source<'a>) -> Line<'a> {
+    source.line_from_parts(self.number, self.span, self.line_break)
+  }
+}
+
+/// Lifetime-free record of one drawable position in caller and source order.
+#[derive(Debug, Clone, Copy)]
+struct DrawableRecord {
+  at: usize,
+  input: usize,
+  span: Span,
+  primary: bool,
+}
+
+/// Lifetime-free record of the closing line of a multi-line span.
+#[derive(Debug, Clone, Copy)]
+struct ClosingRecord {
+  line: LineRecord,
+  covered: Span,
+}
+
+/// Lifetime-free record of one resolved placement before lines are gathered into excerpts.
+#[derive(Debug, Clone, Copy)]
+struct PlacementRecord {
+  at: usize,
+  primary: bool,
+  opening_column: u64,
+  opening_span: Span,
+  opening_line: LineRecord,
+  opening_covered: Span,
+  closing: Option<ClosingRecord>,
+  depth: u64,
+  compact: bool,
+}
+
+impl PlacementRecord {
+  #[inline]
+  const fn first(&self) -> u64 {
+    self.opening_line.number
+  }
+
+  #[inline]
+  const fn last(&self) -> u64 {
+    match self.closing {
+      Some(closing) => closing.line.number,
+      None => self.first(),
+    }
+  }
+}
+
+/// Lifetime-free record of one marker row, paired with `diagnostic` during emission to recover
+/// the label text in O(1).
+#[derive(Debug, Clone, Copy)]
+struct PhraseRecord {
+  primary: bool,
+  at: usize,
+  line: u64,
+  ends: Ends,
+  depth: u64,
+  compact: bool,
+}
+
+/// Lifetime-free record of one drawn source line and its slice of marks.
+#[derive(Debug, Clone)]
+struct ExcerptRecord {
+  line: LineRecord,
+  marks: core::ops::Range<usize>,
+  after: Option<u64>,
+}
+
+/// Lifetime-free record of one input's block.
+#[derive(Debug, Clone)]
+struct BlockRecord {
+  input: usize,
+  line: u64,
+  column: u64,
+  at: usize,
+  depth: u64,
+  excerpts: core::ops::Range<usize>,
+  connectors: core::ops::Range<usize>,
+}
+
+/// Internal classification of why a terminal or SVG render failed.
+///
+/// Mapped to [`fmt::Error`] on [`fmt::Write`] entry points and to distinct
+/// `std::io::ErrorKind` values on `std::io::Write` entry points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderError {
+  /// The allocator refused memory while growing a plan or capture buffer.
+  OutOfMemory,
+  /// The formatted SVG message exceeded `Terminal::max_svg_message_bytes`.
+  #[cfg(feature = "svg")]
+  MessageTooLarge,
+  /// The writer refused a write or a caller's [`fmt::Display`] returned [`fmt::Error`].
+  Format,
+}
+
+impl RenderError {
+  #[inline]
+  const fn into_fmt(self) -> fmt::Error {
+    match self {
+      Self::OutOfMemory | Self::Format => fmt::Error,
+      #[cfg(feature = "svg")]
+      Self::MessageTooLarge => fmt::Error,
+    }
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  const fn io_kind(self) -> std::io::ErrorKind {
+    match self {
+      Self::OutOfMemory => std::io::ErrorKind::OutOfMemory,
+      #[cfg(feature = "svg")]
+      Self::MessageTooLarge => std::io::ErrorKind::InvalidInput,
+      Self::Format => std::io::ErrorKind::Other,
+    }
+  }
+}
+
+/// Fallible binary min-heap over `(offset, placement_index)` backed by a reusable [`Vec`].
+#[derive(Debug, Default)]
+pub(super) struct PendingEnds(Vec<(usize, usize)>);
+
+impl PendingEnds {
+  pub(super) const fn new() -> Self {
+    Self(Vec::new())
+  }
+
+  pub(super) fn clear(&mut self) {
+    self.0.clear();
+  }
+
+  pub(super) fn peek(&self) -> Option<(usize, usize)> {
+    self.0.first().copied()
+  }
+
+  pub(super) fn try_push(&mut self, item: (usize, usize)) -> Result<(), RenderError> {
+    try_push(&mut self.0, item)?;
+    let mut child = self.0.len() - 1;
+    while child > 0 {
+      let parent = (child - 1) / 2;
+      if self.0[child] >= self.0[parent] {
+        break;
+      }
+      self.0.swap(child, parent);
+      child = parent;
+    }
+    Ok(())
+  }
+
+  pub(super) fn pop(&mut self) -> Option<(usize, usize)> {
+    if self.0.is_empty() {
+      return None;
+    }
+    let min = self.0.swap_remove(0);
+    let len = self.0.len();
+    let mut parent = 0;
+    loop {
+      let left = parent * 2 + 1;
+      if left >= len {
+        break;
+      }
+      let right = left + 1;
+      let smallest = if right < len && self.0[right] < self.0[left] {
+        right
+      } else {
+        left
+      };
+      if self.0[parent] <= self.0[smallest] {
+        break;
+      }
+      self.0.swap(parent, smallest);
+      parent = smallest;
+    }
+    Some(min)
+  }
+}
+
+/// Fallible `Vec::push` returning [`RenderError::OutOfMemory`] instead of aborting on allocation
+/// failure.
+///
+/// Allocates exact capacity when growing from empty (keeping one-shot single-label renders small)
+/// and uses amortized growth once capacity is already allocated (preserving O(n) growth across
+/// larger diagnostics).
+#[inline]
+fn try_push<T>(vec: &mut Vec<T>, value: T) -> Result<(), RenderError> {
+  if vec.len() == vec.capacity() {
+    if vec.capacity() == 0 {
+      vec
+        .try_reserve_exact(1)
+        .map_err(|_| RenderError::OutOfMemory)?;
+    } else {
+      vec.try_reserve(1).map_err(|_| RenderError::OutOfMemory)?;
+    }
+  }
+  vec.push(value);
+  Ok(())
+}
+
+/// Fallible reservation mapped to [`RenderError::OutOfMemory`]: exact when empty, amortized when
+/// already warm.
+#[inline]
+fn try_reserve_for<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), RenderError> {
+  if additional <= vec.capacity() - vec.len() {
+    return Ok(());
+  }
+  if vec.capacity() == 0 {
+    vec
+      .try_reserve_exact(additional)
+      .map_err(|_| RenderError::OutOfMemory)
+  } else {
+    vec
+      .try_reserve(additional)
+      .map_err(|_| RenderError::OutOfMemory)
+  }
+}
+
+/// Reusable scratch space for [`Terminal::render_with`] and `Terminal::render_svg_with`.
+///
+/// Stores lifetime-free internal plan buffers so callers rendering many diagnostics can hoist one
+/// `Scratch` outside the loop and reuse its capacity without repeated heap allocations. Every
+/// internal growth uses fallible reservation and returns [`fmt::Error`] if the allocator refuses
+/// memory rather than aborting.
+#[derive(Debug, Default)]
+pub struct Scratch {
+  plan: Plan,
+  #[cfg(feature = "svg")]
+  svg_message: String,
+}
+
+impl Scratch {
+  /// Creates an empty scratch buffer with no pre-allocated capacity.
+  #[inline]
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      plan: Plan::new(),
+      #[cfg(feature = "svg")]
+      svg_message: String::new(),
+    }
+  }
+
+  /// Clears all retained records while keeping allocated capacity for reuse.
+  pub fn clear(&mut self) {
+    self.plan.clear();
+    #[cfg(feature = "svg")]
+    self.svg_message.clear();
+  }
+}
+
+/// Every auto trait [`Scratch`] carries, pinned alongside [`Terminal`].
+const _: fn() = || {
+  fn carries<T: 'static + Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+  carries::<Scratch>();
+};
+
+/// A [`fmt::Display`] wrapper returned by [`Terminal::display`].
+///
+/// Streams the render directly into the formatter without buffering an intermediate string; if the
+/// allocator refuses memory while building the plan, falls back to the headline and help followed
+/// by `(source not shown: out of memory)` rather than failing [`fmt::Display::fmt`].
+#[derive(Debug)]
+pub struct Rendered<'a, P> {
+  terminal: &'a Terminal<P>,
+  diagnostic: &'a Diagnostic<'a>,
+  inputs: &'a [Input<'a>],
+}
+
+impl<P> Clone for Rendered<'_, P> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<P> Copy for Rendered<'_, P> {}
+
+impl<P: Palette> fmt::Display for Rendered<'_, P> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut scratch = Scratch::new();
+    match self
+      .terminal
+      .render_with_error(&mut scratch, self.diagnostic, self.inputs, f)
+    {
+      Ok(()) => Ok(()),
+      Err(RenderError::OutOfMemory) => {
+        scratch.clear();
+        let mut surface = Ansi::new(f);
+        let measure = self.terminal.measure();
+        self.terminal.emit(
+          &mut scratch.plan,
+          self.diagnostic,
+          self.inputs,
+          measure,
+          &mut surface,
+          self.terminal.capability,
+        )?;
+        f.write_str("(source not shown: out of memory)\n")
+      }
+      Err(err) => Err(err.into_fmt()),
+    }
+  }
 }
 
 /// Which part of a span one mark draws.
@@ -62,10 +369,7 @@ pub(super) enum Ends {
 pub(super) struct Phrase<'a> {
   pub(super) text: Option<&'a str>,
   pub(super) primary: bool,
-  /// Where this was in the caller's order.
-  pub(super) at: usize,
-  /// The line the mark is drawn under. Carried rather than paired up outside, because the marks of
-  /// a whole render are one flat run and an excerpt takes its slice of them by walking it.
+  #[cfg(test)]
   pub(super) line: u64,
   pub(super) ends: Ends,
   /// The connector column the span was given, counting from 1, or zero for a span that needs none.
@@ -85,22 +389,6 @@ impl Phrase<'_> {
       Role::SecondaryLabel
     }
   }
-}
-
-/// One source line, and every mark that will be drawn under it.
-///
-/// `marks` indexes one flat run rather than owning a `Vec` of its own: the marker rows of a whole
-/// render are a single allocation, and an excerpt names its slice of them.
-///
-/// It may name none. A line between a multi-line span's ends carries no mark and is drawn anyway,
-/// because a bracket down the margin of lines a reader cannot see says nothing.
-#[derive(Debug, Clone)]
-pub(super) struct Excerpt<'a> {
-  pub(super) line: Line<'a>,
-  pub(super) marks: core::ops::Range<usize>,
-  /// The line before this one in the same input, when lines were left out between them and a `...`
-  /// row stands in for what is missing.
-  pub(super) after: Option<u64>,
 }
 
 /// One multi-line span's connector: the rows it runs down, the column it runs in, and how it starts.
@@ -144,47 +432,13 @@ impl Connector {
   }
 }
 
-/// One input's whole block: what the `-->` line says, and the geometry every row under it shares.
-#[derive(Debug, Clone)]
+/// One input's block header handed to [`Presentation::open_block`].
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Block<'a> {
   pub(super) origin: Option<&'a str>,
   /// Where the input's earliest caller position is, in the units the `-->` line reports.
   pub(super) line: u64,
   pub(super) column: u64,
-  /// The earliest caller position anywhere in this input, which is where the input sits among the
-  /// others.
-  pub(super) at: usize,
-  /// How many connector columns this input's multi-line spans need, and zero when it has none —
-  /// which is what keeps an input without them flush against the gutter.
-  pub(super) depth: u64,
-  pub(super) excerpts: core::ops::Range<usize>,
-  pub(super) connectors: core::ops::Range<usize>,
-}
-
-/// Where a span is drawn, before the lines are gathered into excerpts.
-#[derive(Debug, Clone, Copy)]
-struct Placement<'a> {
-  at: usize,
-  text: Option<&'a str>,
-  primary: bool,
-  opening: Opening<'a>,
-  /// The last line the span is drawn on, for a span drawn on more than one.
-  closing: Option<RegionLine<'a>>,
-  depth: u64,
-  compact: bool,
-}
-
-impl Placement<'_> {
-  const fn first(&self) -> u64 {
-    self.opening.line().line().number()
-  }
-
-  fn last(&self) -> u64 {
-    match self.closing {
-      Some(closing) => closing.line().number(),
-      None => self.first(),
-    }
-  }
 }
 
 /// Renders a diagnostic and its source to a fixed-width terminal.
@@ -607,7 +861,7 @@ impl<P: Palette> Terminal<P> {
   /// caller's own words, and gives two reasons: caller text **passes through** — printed once,
   /// straight to the writer, so a writer unwilling to take it refuses it — and the caller already
   /// spent the memory it is asking painty to spend, so it can pass something shorter. That holds
-  /// for [`render`](Self::render) and for [`painty::html`](crate::html). Both halves of it are
+  /// for [`render`](Self::render) and for `painty::html`. Both halves of it are
   /// false here, and this is the only place they are.
   ///
   /// It does not pass through. An SVG states its size in its root element, so the render runs
@@ -648,11 +902,11 @@ impl<P: Palette> Terminal<P> {
   ///
   /// That a message under this number renders. It bounds what the capture will *attempt*; whether
   /// the machine can serve the attempt is the allocator's answer, and under memory pressure it may
-  /// be no. That arrives as **the same `Err`, with `out` untouched**, rather than as the process
+  /// be no. On [`render_svg`](Self::render_svg) and [`render_svg_with`](Self::render_svg_with)
+  /// that arrives as the same [`fmt::Error`] with `out` untouched, rather than as the process
   /// aborting — which is what an ordinary `String` would have done, in the middle of reporting a
-  /// failure that had already happened. The two causes are deliberately not distinguished; the
-  /// reasoning is on `Captured`, and the short form is that they have the same contract, the same
-  /// remedy and the same discriminator.
+  /// failure that had already happened. On `std::io::Write` entry points the two causes map to
+  /// `std::io::ErrorKind::InvalidInput` and `std::io::ErrorKind::OutOfMemory`.
   ///
   /// # The number
   ///
@@ -707,8 +961,143 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
+    let mut scratch = Scratch::new();
+    self.render_with(&mut scratch, diagnostic, inputs, out)
+  }
+
+  /// Writes `diagnostic` against the caller's inputs, reusing the internal workspace in `scratch`.
+  ///
+  /// Produces output byte-for-byte identical to [`render`](Self::render). Reusing one [`Scratch`]
+  /// across diagnostics avoids repeated heap allocations when the retained capacity covers the new
+  /// diagnostic. Returns [`fmt::Error`] if either `out` refuses a write or the allocator refuses
+  /// memory, leaving `out` untouched on allocation failure.
+  pub fn render_with(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl fmt::Write,
+  ) -> fmt::Result {
+    self
+      .render_with_error(scratch, diagnostic, inputs, out)
+      .map_err(RenderError::into_fmt)
+  }
+
+  fn render_with_error(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl fmt::Write,
+  ) -> Result<(), RenderError> {
     let mut surface = Ansi::new(out);
-    self.draw(diagnostic, inputs, &mut surface, self.capability)
+    self.draw_with(
+      &mut scratch.plan,
+      diagnostic,
+      inputs,
+      &mut surface,
+      self.capability,
+    )
+  }
+
+  /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
+  ///
+  /// Matches [`render`](Self::render) when allocation succeeds, and if the allocator refuses
+  /// memory while building the plan, falls back to the headline and help followed by
+  /// `(source not shown: out of memory)` so `to_string()` and `format!` do not panic.
+  #[inline]
+  #[must_use]
+  pub const fn display<'a>(
+    &'a self,
+    diagnostic: &'a Diagnostic<'a>,
+    inputs: &'a [Input<'a>],
+  ) -> Rendered<'a, P> {
+    Rendered {
+      terminal: self,
+      diagnostic,
+      inputs,
+    }
+  }
+
+  /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`].
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused, or
+  /// [`std::io::ErrorKind::Other`] if a caller [`fmt::Display`] fails.
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
+  pub fn render_io(
+    &self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut scratch = Scratch::new();
+    self.render_io_with(&mut scratch, diagnostic, inputs, out)
+  }
+
+  /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`], reusing `scratch`.
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused, or
+  /// [`std::io::ErrorKind::Other`] if a caller [`fmt::Display`] fails.
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
+  pub fn render_io_with(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut writer = crate::io::IoWriter::new(out);
+    let result = self
+      .render_with_error(scratch, diagnostic, inputs, &mut writer)
+      .map_err(RenderError::io_kind);
+    writer.finish(result)
+  }
+
+  /// Writes the same SVG image as [`render_svg`](Self::render_svg) into a [`std::io::Write`].
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused,
+  /// [`std::io::ErrorKind::InvalidInput`] if the formatted message exceeds
+  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes), or [`std::io::ErrorKind::Other`] if a
+  /// caller [`fmt::Display`] fails.
+  #[cfg(all(feature = "svg", feature = "std"))]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "svg", feature = "std"))))]
+  pub fn render_svg_io(
+    &self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut scratch = Scratch::new();
+    self.render_svg_io_with(&mut scratch, diagnostic, inputs, out)
+  }
+
+  /// Writes the same SVG image as [`render_svg_with`](Self::render_svg_with) into a
+  /// [`std::io::Write`], reusing `scratch`.
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. Otherwise returns
+  /// [`std::io::ErrorKind::OutOfMemory`] if allocation is refused,
+  /// [`std::io::ErrorKind::InvalidInput`] if the formatted message exceeds
+  /// [`max_svg_message_bytes`](Self::max_svg_message_bytes), or [`std::io::ErrorKind::Other`] if a
+  /// caller [`fmt::Display`] fails.
+  #[cfg(all(feature = "svg", feature = "std"))]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "svg", feature = "std"))))]
+  pub fn render_svg_io_with(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut writer = crate::io::IoWriter::new(out);
+    let result = self
+      .render_svg_with_error(scratch, diagnostic, inputs, &mut writer)
+      .map_err(RenderError::io_kind);
+    writer.finish(result)
   }
 
   /// Writes the same render as [`render`](Self::render), as an SVG image of a terminal.
@@ -834,72 +1223,128 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
-    use super::svg::{Captured, Document, Extent, Verbatim, close_document, open_document};
-
-    // Once, before either pass, and the value the passes see is a `&str`. Formatting it inside the
-    // measuring pass would be the same defect one layer down: what the second pass then renders is
-    // a second answer from the same caller.
-    //
-    // Bounded, because holding it is what makes it a hazard — see
-    // [`max_svg_message_bytes`](Self::max_svg_message_bytes). Saturating when the ceiling does not
-    // fit the target's pointer, which is what the byte budget beside it already does: a ceiling
-    // past the address space is not a weaker bound than `usize::MAX`, because no `String` reaches
-    // `usize::MAX` without the allocator refusing first.
-    let ceiling = usize::try_from(Self::max_svg_message_bytes()).unwrap_or(usize::MAX);
-    let mut captured = Captured::new(ceiling);
-    fmt::Write::write_fmt(&mut captured, format_args!("{}", diagnostic.message()))?;
-    // And asked again, because the `?` above reports what the caller's `Display` returned rather
-    // than what this capture did — see [`Captured`].
-    let message = captured.whole()?;
-    let verbatim = Verbatim(&message);
-    let diagnostic = &diagnostic.saying(&verbatim);
-
-    let mut extent = Extent::new();
-    self.draw(diagnostic, inputs, &mut extent, ColorCapability::TrueColor)?;
-    let (cells, rows) = extent.finish();
-
-    open_document(out, cells, rows, &self.palette)?;
-    let mut document = Document::new(out);
-    self.draw(
-      diagnostic,
-      inputs,
-      &mut document,
-      ColorCapability::TrueColor,
-    )?;
-    document.finish()?;
-    close_document(out)
+    let mut scratch = Scratch::new();
+    self.render_svg_with(&mut scratch, diagnostic, inputs, out)
   }
 
-  /// One render, onto whatever surface it is given.
+  /// Writes the same SVG image as [`render_svg`](Self::render_svg), reusing the internal workspace
+  /// and message capture buffer in `scratch`.
   ///
-  /// Everything above the surface — the plan, the style, the gutter, the order of the hooks — is
-  /// the same call whatever the medium, which is the whole of what makes a second output a
-  /// surface rather than a second renderer.
-  ///
-  /// The capability is a parameter rather than read off `self` because it is a fact about the
-  /// DEVICE and not about the render: it decides which escapes may be emitted, and a medium with
-  /// no escapes is not the one it was answered for. See
-  /// [`render_svg`](Self::render_svg).
-  pub(super) fn draw(
+  /// Reusing one [`Scratch`] across diagnostics avoids repeated heap allocations when the retained
+  /// capacity covers the new diagnostic and formatted message. Returns [`fmt::Error`] with `out`
+  /// untouched if the message exceeds [`max_svg_message_bytes`](Self::max_svg_message_bytes) or
+  /// if the allocator refuses memory.
+  #[cfg(feature = "svg")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "svg")))]
+  pub fn render_svg_with(
     &self,
+    scratch: &mut Scratch,
     diagnostic: &Diagnostic<'_>,
     inputs: &[Input<'_>],
-    surface: &mut dyn Surface,
-    capability: ColorCapability,
+    out: &mut impl fmt::Write,
   ) -> fmt::Result {
-    // Measured against the same stops and the same budget the rows below are, and by one value
-    // rather than two, because the plan decides one thing about a row it does not draw — see
-    // [`Measure`].
+    self
+      .render_svg_with_error(scratch, diagnostic, inputs, out)
+      .map_err(RenderError::into_fmt)
+  }
+
+  #[cfg(feature = "svg")]
+  fn render_svg_with_error(
+    &self,
+    scratch: &mut Scratch,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl fmt::Write,
+  ) -> Result<(), RenderError> {
+    use super::svg::{Captured, Document, Extent, Verbatim, close_document, open_document};
+
+    let Scratch { plan, svg_message } = scratch;
+    plan.clear();
+
+    // Format the caller's message once into the reusable scratch buffer, bounded by
+    // `max_svg_message_bytes` and fallible reservation.
+    let ceiling = usize::try_from(Self::max_svg_message_bytes()).unwrap_or(usize::MAX);
+    let mut captured = Captured::new(svg_message, ceiling);
+    let formatted = fmt::Write::write_fmt(&mut captured, format_args!("{}", diagnostic.message()));
+    let message = captured.finish(formatted)?;
+    let verbatim = Verbatim(message);
+    let diagnostic = &diagnostic.saying(&verbatim);
+
     let measure = self.measure();
     let style = self.presentation;
-    let mut plan = Plan::of(
+    plan.build(
       diagnostic,
       inputs,
       measure,
       style,
       self.context_before,
       self.context_after,
-    );
+    )?;
+
+    let mut extent = Extent::new();
+    self
+      .emit(
+        plan,
+        diagnostic,
+        inputs,
+        measure,
+        &mut extent,
+        ColorCapability::TrueColor,
+      )
+      .map_err(|_| RenderError::Format)?;
+    let (cells, rows) = extent.finish();
+
+    open_document(out, cells, rows, &self.palette).map_err(|_| RenderError::Format)?;
+    let mut document = Document::new(out);
+    self
+      .emit(
+        plan,
+        diagnostic,
+        inputs,
+        measure,
+        &mut document,
+        ColorCapability::TrueColor,
+      )
+      .map_err(|_| RenderError::Format)?;
+    document.finish().map_err(|_| RenderError::Format)?;
+    close_document(out).map_err(|_| RenderError::Format)
+  }
+
+  /// One render, onto whatever surface it is given, reusing `plan`.
+  fn draw_with(
+    &self,
+    plan: &mut Plan,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    surface: &mut dyn Surface,
+    capability: ColorCapability,
+  ) -> Result<(), RenderError> {
+    let measure = self.measure();
+    let style = self.presentation;
+    plan.build(
+      diagnostic,
+      inputs,
+      measure,
+      style,
+      self.context_before,
+      self.context_after,
+    )?;
+    self
+      .emit(plan, diagnostic, inputs, measure, surface, capability)
+      .map_err(|_| RenderError::Format)
+  }
+
+  /// Streams a built [`Plan`] onto `surface` without allocating.
+  fn emit(
+    &self,
+    plan: &mut Plan,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    measure: Measure,
+    surface: &mut dyn Surface,
+    capability: ColorCapability,
+  ) -> fmt::Result {
+    let style = self.presentation;
     let gutter = plan.gutter();
     let mut paint = Painter::new(surface, &self.palette, capability);
 
@@ -910,103 +1355,54 @@ impl<P: Palette> Terminal<P> {
       excerpts,
       marks,
       connectors,
-    } = &mut plan;
-    // One slot per connector column, resized per block and refilled per row.
-    let mut margin: Vec<Option<Standing>> = Vec::new();
+      margin,
+      ..
+    } = plan;
 
     for (index, block) in blocks.iter().enumerate() {
-      // A header per input, and the key is the input INDEX rather than the origin string. Resolving
-      // each span against its own input was half the multi-input fix; the other half is saying which
-      // input a row came from, because a secondary label in another file was otherwise drawn under
-      // the first file's header — the reader told, confidently and silently, that text came from a
-      // file it did not come from. Two inputs with no origin, or with the same one, are still two
-      // inputs, and only the index distinguishes them.
-      //
-      // A CHARACTER column, and the marker rows below are in DISPLAY columns. Two units in one
-      // frame is deliberate, because the two rows are read by different things.
-      //
-      // This line is MACHINE-PARSED. `rustc` writes it, and editors, IDEs and LSP clients read
-      // `file:line:column` off it to move a cursor — in characters, which is what every one of
-      // them means by a column and what `Position::column` already answers. A display column here
-      // is silently wrong on exactly the lines this crate is proudest of getting right: a tab or
-      // a wide character makes the two disagree, and the consumer navigates to the wrong place
-      // with no way to tell. Character's failure mode is visible and conventional; display's is
-      // silent, which is the one thing this crate exists not to do.
-      //
-      // The marker rows stay in display columns because they are read by a HUMAN looking at the row
-      // above them, where a caret has to sit under the glyph a terminal painted.
-      //
-      // It costs nothing, which is the smaller half of the argument and worth writing down: the
-      // resolve that found this line computed the character column on its way past, so the header
-      // is a value layer 2 already produced. The display column was a grapheme walk over every
-      // cluster before the offset, unbounded, and the dominant term of a whole render at k=1.
-      //
-      // WHICH position it names is the caller's earliest one in this input, not the topmost line
-      // drawn. A multi-line span opening twenty lines above the primary would otherwise send an
-      // editor to a line the diagnostic is not about.
-      //
-      // The style writes it, because how a location is announced is one of the things the styles
-      // differ in; WHICH location it announces is decided here, and is not a style's to move.
-      //
-      // Whether this is the render's FIRST block is the style's business too, and only because a
-      // third style made it one: two of them frame each block, and one frames the whole render, so
-      // a later input is introduced inside a frame that is already open.
-      style.open_block(&mut paint, gutter, block, index == 0)?;
+      let input = inputs[block.input];
+      let header = Block {
+        origin: input.origin(),
+        line: block.line,
+        column: block.column,
+      };
+      style.open_block(&mut paint, gutter, &header, index == 0)?;
 
       let running = &connectors[block.connectors.clone()];
       margin.clear();
+      // `plan.build` already pre-reserved `margin` to the maximum block depth before emission
+      // began, so this resize never allocates.
       margin.resize(slot(block.depth), None);
 
+      let source = input.source();
       for index in block.excerpts.clone() {
         let excerpt = &excerpts[index];
-        let number = excerpt.line.number();
-        let cells = measure.cells(excerpt.line);
+        let line = excerpt.line.resolve(source);
+        let number = line.number();
+        let cells = measure.cells(line);
         let placed = &mut marks[excerpt.marks.clone()];
         let row = cells.place_marks(placed, measure.budget);
 
-        // Lines were left out above this one, so a row stands where they would have been — with
-        // the connectors of every span that runs THROUGH them, since a bracket that vanished over a
-        // gap would read as two brackets.
         if let Some(above) = excerpt.after {
-          fill(&mut margin, running, |connector| {
+          fill(margin, running, |connector| {
             connector
               .spans_the_gap(above, number)
               .then(|| style.bracket(Part::Gap, connector.role, connector.compact))
               .flatten()
               .map(|glyph| Standing::new(glyph, connector.role, Part::Gap))
           });
-          style.elision_row(&mut paint, Frame::new(gutter, block.depth, &margin))?;
+          style.elision_row(&mut paint, Frame::new(gutter, block.depth, margin))?;
         }
 
-        // WHICH part of a bracket a row shows is arithmetic over the connector's two ends and is
-        // settled here; what stands there is the style's answer and nothing else.
-        // WHICH part each column shows travels with the glyph, so a style drawing across the
-        // margin reads it one column at a time. It was a single `turns: Option<u64>` — the column a
-        // bracket turned in, and the rightmost where two did — until a row with ends at two depths
-        // and a bracket running between them showed what that projection cost. See [`Standing`].
-        fill(&mut margin, running, |connector| {
+        fill(margin, running, |connector| {
           let part = connector.part_on(number)?;
           style
             .bracket(part, connector.role, connector.compact)
             .map(|glyph| Standing::new(glyph, connector.role, part))
         });
 
-        // The field is the style's, the margin and the text are not. Straight to the writer, not
-        // through a `String` first: materialising the row commits the allocation before the writer
-        // is ever consulted, so a caller with a bounded or refusing `fmt::Write` — the whole reason
-        // this takes one — cannot decline what it never saw.
-        //
-        // And bounded, because streaming only moves the cost to a writer that accepts: a row is the
-        // line's length times the tab width, both caller-owned, so the ceiling is on the product.
-        // The `…` is inside the styled run deliberately — it stands where source would have stood,
-        // occupies the one cell `underline` reserved for it, and is what stops the cut being
-        // silent.
-        //
-        // Written ONCE for the line rather than once per label, and placed against the stop the one
-        // walk found. `underline` would answer the same columns — it is `never_empty` over that same
-        // call — but asking again would walk the window again.
         style.line_field(&mut paint, gutter, number)?;
-        style.margin(&mut paint, Frame::new(gutter, block.depth, &margin))?;
+        style.margin(&mut paint, Frame::new(gutter, block.depth, margin))?;
         paint.styled_with(Role::SourceText, |shown| {
           if row.left_elided {
             fmt::Write::write_char(shown, '\u{2026}')?;
@@ -1019,49 +1415,35 @@ impl<P: Palette> Terminal<P> {
         })?;
         paint.newline()?;
 
-        // ── The margin every row UNDER the source row is drawn against ──────────────────────────
-        //
-        // The source row is the last thing that shows a bracket's ends. Below it, an opening has
-        // opened and a closing has finished, so the only thing a connector column can truthfully
-        // say is that its bracket is still running — and every row under this one is drawn against
-        // that same state, whatever it says and in whatever order the marks arrive.
-        //
-        // **Rebuilt in one pass, before any mark hook can read it.** It used to be reached one mark
-        // at a time, as each hook returned: `Ends::Opens` set its own column to the running bar
-        // afterwards and `Ends::Closes` cleared its own column afterwards, which is the same
-        // destination by a route that passes through states no row should ever be drawn against.
-        // A hook drawn early was handed the columns of the marks that had not run yet — still
-        // holding the SOURCE row's opening and closing glyphs — so what a style drew in another
-        // span's column was a function of the CALLER's order.
-        //
-        // It shipped for as long as there were two styles because no test read a connector: the
-        // cross-style property parses marks and steps over the margin, and goldens pin one order.
-        // Both original styles were affected — `whole` writes the whole margin, so a label sharing
-        // a line with a multi-line opening drew that opening's glyph on its own row whenever the
-        // caller sent the label first. `a_row_below_a_source_row_shows_no_bracket_opening` and
-        // `the_caller_order_permutes_the_rows_under_a_line` are that case from the two directions,
-        // and `what_a_style_is_handed_below_a_source_row_is_the_running_state` asserts the state
-        // itself rather than a consequence of it.
-        //
-        // Which is why it is built HERE rather than tolerated in the styles. A style that coped
-        // with an unnormalised slice would be compensating for the renderer, and the next style
-        // would not know it had to.
-        fill(&mut margin, running, |connector| {
+        fill(margin, running, |connector| {
           matches!(connector.part_on(number), Some(Part::Opens | Part::Runs))
             .then(|| style.bracket(Part::Runs, connector.role, connector.compact))
             .flatten()
             .map(|glyph| Standing::new(glyph, connector.role, Part::Runs))
         });
 
-        let frame = Frame::new(gutter, block.depth, &margin);
+        let frame = Frame::new(gutter, block.depth, margin);
         for mark in placed.iter() {
-          let phrase = *mark.payload();
+          let record = *mark.payload();
+          let text = if record.ends == Ends::Opens {
+            None
+          } else if record.at == 0 {
+            diagnostic.primary_label()
+          } else {
+            diagnostic.labels().get(record.at - 1).map(Label::text)
+          };
+          let phrase = Phrase {
+            text,
+            primary: record.primary,
+            #[cfg(test)]
+            line: record.line,
+            ends: record.ends,
+            depth: record.depth,
+            compact: record.compact,
+          };
           let columns = never_empty(mark.columns());
           match phrase.ends {
             Ends::Whole => style.whole(&mut paint, frame, columns, phrase)?,
-            // Called for every opening, not only for the ones that need a row: whether one is
-            // needed is the style's own rule, and testing `compact` here would be this file
-            // holding half of it.
             Ends::Opens => style.opens(&mut paint, frame, columns.start, phrase)?,
             Ends::Closes => style.closes(&mut paint, frame, columns.end - 1, phrase)?,
           }
@@ -1070,10 +1452,6 @@ impl<P: Palette> Terminal<P> {
       style.close_block(&mut paint, gutter)?;
     }
 
-    // Whether anything was drawn at all reaches BOTH of the hooks below, as one value. A style
-    // whose frame belongs to the whole render needs it twice — its help is a row inside the frame,
-    // and its closing rule is the frame's bottom — and a renderer that answered one of them by
-    // declining to make the call would be sending the same fact two ways.
     let drawn = if blocks.is_empty() {
       Drawn::Nothing
     } else {
@@ -1082,8 +1460,6 @@ impl<P: Palette> Terminal<P> {
     if let Some(help) = diagnostic.help() {
       style.help(&mut paint, gutter, help, drawn)?;
     }
-    // After the help, because a style whose frame belongs to the whole render says the help INSIDE
-    // it.
     style.close_render(&mut paint, gutter, drawn)?;
     Ok(())
   }
@@ -1109,193 +1485,195 @@ impl Measure {
   }
 }
 
-/// Everything a render works out before it writes anything.
+/// Lifetime-free internal buffers for building and streaming a render plan.
 ///
-/// Four flat runs and no tree: an excerpt names its slice of the marks, and a block names its slice
-/// of the excerpts and of the connectors. So a whole render is four allocations however many labels
-/// and lines it turns out to have, and the gutter — which is as wide as the widest line number
-/// anywhere in it — can be sized before the first row is written.
+/// All vectors and queues are kept across renders inside [`Scratch`] and grown exclusively via
+/// fallible reservation so allocation refusal returns [`RenderError::OutOfMemory`] instead of
+/// aborting.
 #[derive(Debug, Default)]
-pub(super) struct Plan<'a> {
-  pub(super) blocks: Vec<Block<'a>>,
-  pub(super) excerpts: Vec<Excerpt<'a>>,
-  pub(super) marks: Vec<Mark<Phrase<'a>>>,
-  pub(super) connectors: Vec<Connector>,
+pub(super) struct Plan {
+  blocks: Vec<BlockRecord>,
+  excerpts: Vec<ExcerptRecord>,
+  marks: Vec<Mark<PhraseRecord>>,
+  connectors: Vec<Connector>,
+  margin: Vec<Option<Standing>>,
+  drawable: Vec<DrawableRecord>,
+  pending: PendingEnds,
+  placements: Vec<PlacementRecord>,
+  order: Vec<usize>,
+  open: Vec<(u64, u64)>,
+  anchors: Vec<LineRecord>,
+  by_at: Vec<(usize, usize)>,
+  opens: Vec<u64>,
 }
 
-impl<'a> Plan<'a> {
-  /// Everything one render works out before it writes anything.
+impl Plan {
+  const fn new() -> Self {
+    Self {
+      blocks: Vec::new(),
+      excerpts: Vec::new(),
+      marks: Vec::new(),
+      connectors: Vec::new(),
+      margin: Vec::new(),
+      drawable: Vec::new(),
+      pending: PendingEnds::new(),
+      placements: Vec::new(),
+      order: Vec::new(),
+      open: Vec::new(),
+      anchors: Vec::new(),
+      by_at: Vec::new(),
+      opens: Vec::new(),
+    }
+  }
+
+  fn clear(&mut self) {
+    self.blocks.clear();
+    self.excerpts.clear();
+    self.marks.clear();
+    self.connectors.clear();
+    self.margin.clear();
+    self.drawable.clear();
+    self.pending.clear();
+    self.placements.clear();
+    self.order.clear();
+    self.open.clear();
+    self.anchors.clear();
+    self.by_at.clear();
+    self.opens.clear();
+  }
+
+  /// Populates this plan from `diagnostic` and `inputs`, clearing any previous state first.
   ///
-  /// Style-independent, and that is the claim this function makes rather than a convenience: which
-  /// lines are drawn, which cells each end of each span occupies, and which column a bracket runs
-  /// down are answers about the SOURCE and the caller's positions. A presentation chooses the
-  /// glyphs and the rows that carry them; it does not get to move a mark. So every style is built
-  /// on this one plan, and `a_style_changes_appearance_and_not_which_source_is_marked` is what
-  /// holds that claim to more than an intention.
-  pub(super) fn of(
-    diagnostic: &Diagnostic<'a>,
-    inputs: &[Input<'a>],
+  /// Every internal allocation uses fallible reservation and returns [`RenderError::OutOfMemory`]
+  /// on refusal.
+  fn build(
+    &mut self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
     measure: Measure,
     style: &dyn Presentation,
     context_before: u64,
     context_after: u64,
-  ) -> Plan<'a> {
-    // Every position the diagnostic names, in the order the caller gave them, and then only those
-    // that can be drawn at all: an input the caller did not supply and a position with no span both
-    // draw nothing, on the same terms as `Location::entire`.
-    let mut positions = Vec::with_capacity(1 + diagnostic.labels().len());
-    positions.push((diagnostic.primary(), diagnostic.primary_label(), true));
-    for label in diagnostic.labels() {
-      positions.push((label.location(), Some(label.text()), false));
-    }
-    let mut drawable: Vec<Drawable<'a>> = Vec::with_capacity(positions.len());
-    drawable.extend(positions.into_iter().enumerate().filter_map(
-      |(at, (location, text, primary))| {
-        // A caller's input index, used as a slice index. `as` rather than a check, and it cannot
-        // fail — but only because of two facts that live somewhere else. `Location::source` is a
-        // `u32`, by rule 3 of the numeric widths: it matches the width every producer of one
-        // already spells. And every target painty builds for gives `usize` at least that many
-        // bits. `cast_possible_truncation` is silent here for precisely the second reason, so the
-        // lint is not what holds this up: move either fact and nothing about this line changes
-        // while it starts narrowing an index into somebody else's list.
-        //
-        // So both are pinned at the cast that spends them, and both are compile-time.
-        //
-        // The width is NOT pinned here for want of anywhere else — `tests/numeric_widths.rs`
-        // already ascribes `Location::new`, `entire` and `source` to `rule::ForeignKey`, and
-        // widening the field is a compile error in that file before it is one in this one. What
-        // this line adds over that is where it fails and when. It fails the LIBRARY build under
-        // `terminal`, not a test target's; and it fails at the statement whose safety the width
-        // buys, so a reader of the `as` below finds the reason without leaving the function.
-        // Round-tripping the largest index rather than ascribing `fn(..) -> u32` a second time,
-        // because a `u32` in TYPE position inside `src/` is the census's own subject; as a value
-        // it makes the same demand on the compiler, since `entire` takes what `source` returns.
-        //
-        // Planted 2026-08-11: widening `source` to `u64` (and repairing `src/tokora.rs`, which the
-        // compiler catches too) leaves these two errors and nothing else in the library.
-        const _: () = assert!(crate::Location::entire(u32::MAX).source() == u32::MAX);
-        // A 16-bit `usize`, which is the one pointer width that makes the cast below a narrowing.
-        // No target painty can build `terminal` for is 16-bit — the feature implies `std` — so
-        // this is a statement the crate keeps rather than a gate any build here runs into. It does
-        // discriminate: compiled for `msp430-none-elf` it fails, for `thumbv6m-none-eabi` it
-        // passes.
-        const _: () = assert!(usize::BITS >= u32::BITS);
+  ) -> Result<(), RenderError> {
+    self.clear();
+
+    let total_positions = 1usize.saturating_add(diagnostic.labels().len());
+    try_reserve_for(&mut self.drawable, total_positions)?;
+
+    // Compile-time pins matching the `u32` -> `usize` input index conversion below.
+    const _: () = assert!(crate::Location::entire(u32::MAX).source() == u32::MAX);
+    const _: () = assert!(usize::BITS >= u32::BITS);
+
+    let mut push_location =
+      |at: usize, location: crate::Location, primary: bool| -> Result<(), RenderError> {
         let input = location.source() as usize;
-        Some(Drawable {
-          at,
-          input,
-          from: *inputs.get(input)?,
-          span: location.span()?,
-          text,
-          primary,
-        })
-      },
-    ));
+        if inputs.get(input).is_some()
+          && let Some(span) = location.span()
+        {
+          try_push(
+            &mut self.drawable,
+            DrawableRecord {
+              at,
+              input,
+              span,
+              primary,
+            },
+          )?;
+        }
+        Ok(())
+      };
 
-    // RESOLUTION order, which is not the order any of this is drawn in. Layer 2 walks forwards, so
-    // a set of spans resolved in ascending order over one input costs one pass; resolved in the
-    // caller's order it costs one pass EACH, and on a multi-megabyte line each pass is the whole
-    // line again. The caller's order is carried in `at` and put back below.
-    drawable.sort_unstable_by_key(|position| (position.input, position.span.start(), position.at));
+    push_location(0, diagnostic.primary(), true)?;
+    for (index, label) in diagnostic.labels().iter().enumerate() {
+      push_location(index + 1, label.location(), false)?;
+    }
 
-    // One block per input, worked out completely before anything is written: the gutter is as wide
-    // as the widest line number the whole render will show, and the first row does not know what is
-    // coming.
-    let mut plan = Plan::default();
+    // Resolution order: by input, ascending span start, then caller order.
+    self
+      .drawable
+      .sort_unstable_by_key(|position| (position.input, position.span.start(), position.at));
+
     let mut run = 0;
-    while run < drawable.len() {
-      let input = drawable[run].input;
+    while run < self.drawable.len() {
+      let input = self.drawable[run].input;
       let mut end = run;
-      while end < drawable.len() && drawable[end].input == input {
+      while end < self.drawable.len() && self.drawable[end].input == input {
         end += 1;
       }
-      plan.block(
-        &drawable[run..end],
+      self.block(
+        run..end,
+        inputs,
         measure,
         style,
         context_before,
         context_after,
-      );
+      )?;
       run = end;
     }
 
-    // By the order each input FIRST appears, not by its index: the primary is pushed first, so
-    // sorting by index would move another file's label above the position the diagnostic is
-    // actually about. Only the blocks are sorted — the LINES inside one are in source order, which
-    // is what a connector running down the margin between two of them is able to mean.
-    plan.blocks.sort_unstable_by_key(|block| block.at);
-    plan
+    // Order blocks by the earliest caller position in each input.
+    self.blocks.sort_unstable_by_key(|block| block.at);
+
+    // Pre-reserve the connector margin buffer up to the widest block depth before emitting a single
+    // byte to the surface so OOM can never happen mid-render.
+    let max_depth = self
+      .blocks
+      .iter()
+      .map(|block| slot(block.depth))
+      .max()
+      .unwrap_or(0);
+    try_reserve_for(&mut self.margin, max_depth)?;
+    Ok(())
   }
 
   /// How many cells the line-number field takes: the widest number this whole render will show.
-  ///
-  /// Asked of the finished plan rather than of the first row, because the first row does not know
-  /// what is coming and a gutter that widened partway down would leave every row above it
-  /// misaligned.
-  pub(super) fn gutter(&self) -> u64 {
+  fn gutter(&self) -> u64 {
     self
       .excerpts
       .iter()
-      .map(|excerpt| digits(excerpt.line.number()))
+      .map(|excerpt| digits(excerpt.line.number))
       .max()
       .unwrap_or(1)
   }
 
   /// Works out one input's block: where each of its spans is drawn, which lines that puts on the
   /// page, and which column each multi-line connector runs down.
-  pub(super) fn block(
+  fn block(
     &mut self,
-    drawable: &[Drawable<'a>],
+    range: core::ops::Range<usize>,
+    inputs: &[Input<'_>],
     measure: Measure,
     style: &dyn Presentation,
     context_before: u64,
     context_after: u64,
-  ) {
-    let Some(leading) = drawable.first() else {
-      return;
-    };
-    let source = leading.from.source();
+  ) -> Result<(), RenderError> {
+    if range.is_empty() {
+      return Ok(());
+    }
+    let input_index = self.drawable[range.start].input;
+    let source = inputs[input_index].source();
 
     // ── Both ends of every span, in ONE forward walk ────────────────────────────────────────
-    //
-    // The walk is forward-only, so resolving the near ends in one loop and the far ends in another
-    // would be two passes over the input. They are merged instead: the spans arrive in ascending
-    // START order, a span's far end is queued the moment its near end reports there is one, and the
-    // queue is drained ahead of the next start. Every stop is therefore visited in ascending offset
-    // order off one cursor, and a multi-line span costs no pass that a single-line one does not.
-    //
-    // A close goes FIRST where two stops land on the same offset, and that ordering is load-bearing
-    // rather than tidy. A walk asked for an offset it is already standing on cannot see that a line
-    // break ended there — which is the one question a close exists to answer.
     let mut walk = Walk::new(source);
-    let mut pending: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
-    let mut placements: Vec<Placement<'a>> = Vec::with_capacity(drawable.len());
-    // The order the one-pass claim rests on, checked where it is produced. A stop behind the cursor
-    // would still render CORRECTLY — `Walk` restarts rather than answering from where it is — so no
-    // test that reads output can see this go wrong, and a timer at this resolution cannot either.
-    //
-    // The three `debug_assert!`s below were re-examined in the review round that removed every
-    // other one in this crate, and they STAY. The rule that round settled is that a `debug_assert`
-    // is wrong wherever its violation is a wrong ANSWER, because it then chooses wrong output in
-    // release and a panic in debug. These three violate nothing about the answer: `Walk` is total
-    // against any order, so a stop out of sequence costs a second pass over the input and changes
-    // no byte of the render. They guard a RESOURCE claim, which is exactly the kind of property a
-    // debug-only check is the right instrument for — there is nothing for a release build to do
-    // differently, and nothing for it to get wrong.
+    self.pending.clear();
+    self.placements.clear();
+    try_reserve_for(&mut self.placements, range.len())?;
+
     let mut reached = 0;
-    for position in drawable {
+    for drawable_idx in range.clone() {
+      let position = self.drawable[drawable_idx];
       let start = walk.clamped(position.span).start();
-      while let Some(Reverse((at, index))) = pending.peek().copied() {
+      while let Some((at, index)) = self.pending.peek() {
         if at > start {
           break;
         }
-        pending.pop();
+        self.pending.pop();
         debug_assert!(
           at >= reached,
           "a closing at {at} behind a stop at {reached}"
         );
         reached = at;
-        close(&mut walk, &mut placements[index]);
+        close(&mut walk, &mut self.placements[index]);
       }
       debug_assert!(
         start >= reached,
@@ -1304,149 +1682,144 @@ impl<'a> Plan<'a> {
       reached = start;
       let opening = walk.open(position.span);
       if opening.reaches_another_line() {
-        pending.push(Reverse((opening.span().end(), placements.len())));
+        self
+          .pending
+          .try_push((opening.span().end(), self.placements.len()))?;
       }
-      placements.push(Placement {
-        at: position.at,
-        text: position.text,
-        primary: position.primary,
-        opening,
-        closing: None,
-        depth: 0,
-        compact: false,
-      });
+      try_push(
+        &mut self.placements,
+        PlacementRecord {
+          at: position.at,
+          primary: position.primary,
+          opening_column: opening.at().column(),
+          opening_span: opening.span(),
+          opening_line: LineRecord::of(opening.line().line()),
+          opening_covered: opening.line().covered(),
+          closing: None,
+          depth: 0,
+          compact: false,
+        },
+      )?;
     }
-    while let Some(Reverse((at, index))) = pending.pop() {
+    while let Some((at, index)) = self.pending.pop() {
       debug_assert!(
         at >= reached,
         "a closing at {at} behind a stop at {reached}"
       );
       reached = at;
-      close(&mut walk, &mut placements[index]);
+      close(&mut walk, &mut self.placements[index]);
     }
 
     // ── A connector column each, and never two open at once in one column ───────────────────
-    //
-    // Outermost first, so a span that encloses another is assigned before it. A new span takes the
-    // column after the rightmost one still open rather than the leftmost one free: the corner that
-    // closes a span runs RIGHTWARDS from its own column, so a span placed left of one already open
-    // would draw its corner straight through that one's bar and claim to close it.
-    let mut order: Vec<usize> = (0..placements.len())
-      .filter(|&index| placements[index].closing.is_some())
-      .collect();
-    order.sort_unstable_by_key(|&index| {
-      let placement = &placements[index];
+    self.order.clear();
+    for index in 0..self.placements.len() {
+      if self.placements[index].closing.is_some() {
+        try_push(&mut self.order, index)?;
+      }
+    }
+    let placements_ref = &self.placements;
+    self.order.sort_unstable_by_key(|&index| {
+      let placement = &placements_ref[index];
       (placement.first(), Reverse(placement.last()), placement.at)
     });
-    // Still open, in the order they opened — which is also increasing in depth, so the deepest open
-    // column is the last entry and the closed ones behind it can be dropped as they are passed.
-    let mut open: Vec<(u64, u64)> = Vec::new();
+
+    self.open.clear();
     let mut deepest = 0;
-    for index in order {
-      let (first, last) = (placements[index].first(), placements[index].last());
-      while let Some(&(closes, _)) = open.last() {
+    for order_idx in 0..self.order.len() {
+      let index = self.order[order_idx];
+      let (first, last) = (
+        self.placements[index].first(),
+        self.placements[index].last(),
+      );
+      while let Some(&(closes, _)) = self.open.last() {
         if closes >= first {
           break;
         }
-        open.pop();
+        self.open.pop();
       }
-      let depth = open.last().map_or(0, |&(_, depth)| depth) + 1;
-      placements[index].depth = depth;
-      open.push((last, depth));
+      let depth = self.open.last().map_or(0, |&(_, depth)| depth) + 1;
+      self.placements[index].depth = depth;
+      try_push(&mut self.open, (last, depth))?;
       deepest = deepest.max(depth);
     }
 
     // ── Which lines are drawn, and which openings need no row of their own ──────────────────
-    //
-    // Every line an end of a span falls on. Not every line a span covers: that count is the
-    // caller's and a row is not.
-    //
-    // With duplicates until the compact decision has been taken off it, because one anchor is one
-    // mark — so how many times a line appears here is how many marks it will carry, which is half
-    // of what decides whether a span can open without a row of its own.
-    let mut anchors: Vec<Line<'a>> = Vec::with_capacity(placements.len() * 2);
-    for placement in &placements {
-      anchors.push(placement.opening.line().line());
+    self.anchors.clear();
+    try_reserve_for(&mut self.anchors, self.placements.len().saturating_mul(2))?;
+    for index in 0..self.placements.len() {
+      let placement = self.placements[index];
+      try_push(&mut self.anchors, placement.opening_line)?;
       if let Some(closing) = placement.closing {
-        anchors.push(closing.line());
+        try_push(&mut self.anchors, closing.line)?;
       }
     }
-    anchors.sort_unstable_by_key(Line::number);
-    anchors.dedup_by_key(|line| line.number());
+    self.anchors.sort_unstable_by_key(|line| line.number);
+    self.anchors.dedup_by_key(|line| line.number);
 
     // ── What is marked, and on which line ───────────────────────────────────────────────────
     let marks_from = self.marks.len();
-    for placement in &placements {
+    try_reserve_for(&mut self.marks, self.placements.len().saturating_mul(2))?;
+    for index in 0..self.placements.len() {
+      let placement = self.placements[index];
       let (ends, focus) = if placement.closing.is_some() {
         (Ends::Opens, Focus::First)
       } else {
         (Ends::Whole, Focus::Whole)
       };
-      self.marks.push(Mark::with_focus(
-        placement.opening.line().covered(),
-        focus,
-        Phrase {
-          // A label is said once, where the span closes. An opening that repeated it would say one
-          // thing twice about one span and leave a reader looking for the difference.
-          text: if ends == Ends::Whole {
-            placement.text
-          } else {
-            None
-          },
-          primary: placement.primary,
-          at: placement.at,
-          line: placement.first(),
-          ends,
-          depth: placement.depth,
-          compact: false,
-        },
-      ));
-      if let Some(closing) = placement.closing {
-        self.marks.push(Mark::with_focus(
-          closing.covered(),
-          Focus::Last,
-          Phrase {
-            text: placement.text,
+      try_push(
+        &mut self.marks,
+        Mark::with_focus(
+          placement.opening_covered,
+          focus,
+          PhraseRecord {
             primary: placement.primary,
             at: placement.at,
-            line: closing.line().number(),
-            ends: Ends::Closes,
+            line: placement.first(),
+            ends,
             depth: placement.depth,
             compact: false,
           },
-        ));
+        ),
+      )?;
+      if let Some(closing) = placement.closing {
+        try_push(
+          &mut self.marks,
+          Mark::with_focus(
+            closing.covered,
+            Focus::Last,
+            PhraseRecord {
+              primary: placement.primary,
+              at: placement.at,
+              line: closing.line.number,
+              ends: Ends::Closes,
+              depth: placement.depth,
+              compact: false,
+            },
+          ),
+        )?;
       }
     }
-    // Line order for the excerpts to take their slices in, and the CALLER's order under each line —
-    // so the primary leads whether or not it is the leftmost thing there.
-    self.marks[marks_from..].sort_by_key(|mark| (mark.payload().line, mark.payload().at));
+    // In-place sort (zero heap allocation); `(line, at)` is unique within a block.
+    self.marks[marks_from..].sort_unstable_by_key(|mark| (mark.payload().line, mark.payload().at));
 
-    // Map caller order `at` -> placement index in O(k log k) so compact propagation stays
-    // O(k log k) in the label count.
-    let mut by_at: Vec<(usize, usize)> = placements
-      .iter()
-      .enumerate()
-      .map(|(index, placement)| (placement.at, index))
-      .collect();
-    by_at.sort_unstable_by_key(|&(at, _)| at);
-    let placement_of = |at: usize| -> Option<usize> {
-      by_at
-        .binary_search_by_key(&at, |&(key, _)| key)
-        .ok()
-        .map(|slot| by_at[slot].1)
-    };
+    // Map caller order `at` -> placement index in O(k log k).
+    self.by_at.clear();
+    try_reserve_for(&mut self.by_at, self.placements.len())?;
+    for index in 0..self.placements.len() {
+      try_push(&mut self.by_at, (self.placements[index].at, index))?;
+    }
+    self.by_at.sort_unstable_by_key(|&(at, _)| at);
 
     // Decide whether each multi-line span opens in the margin against the exact windowed row that
-    // `draw` will produce for its opening line. A left-elided row cannot name its first non-blank
-    // without a marker, so `drawn` is false whenever `row.left_elided` is true or the opening cell
-    // lies outside the window.
+    // `emit` will produce for its opening line.
     let mut scan_cursor = marks_from;
-    for &anchor in &anchors {
+    for anchor_idx in 0..self.anchors.len() {
+      let anchor = self.anchors[anchor_idx];
       let from = scan_cursor;
       while self
         .marks
         .get(scan_cursor)
-        .is_some_and(|mark| mark.payload().line == anchor.number())
+        .is_some_and(|mark| mark.payload().line == anchor.number)
       {
         scan_cursor += 1;
       }
@@ -1457,20 +1830,22 @@ impl<'a> Plan<'a> {
       {
         continue;
       }
-      let cells = measure.cells(anchor);
+      let line = anchor.resolve(source);
+      let cells = measure.cells(line);
       let row = cells.place_marks(line_marks, measure.budget);
-      let text = anchor.text();
-      let line_start = anchor.span().start();
+      let text = line.text();
+      let line_start = line.span().start();
       for mark in line_marks.iter() {
         let phrase = *mark.payload();
         if phrase.ends != Ends::Opens {
           continue;
         }
-        let Some(index) = placement_of(phrase.at) else {
+        let Ok(slot_idx) = self.by_at.binary_search_by_key(&phrase.at, |&(key, _)| key) else {
           continue;
         };
-        let placement = &mut placements[index];
-        let covered = placement.opening.line().covered();
+        let placement_idx = self.by_at[slot_idx].1;
+        let placement = &mut self.placements[placement_idx];
+        let covered = placement.opening_covered;
         let before = covered.start() - line_start;
         // An opening goes to the margin only when everything before it is whitespace, it starts at
         // a visible non-blank cluster boundary, and the row draws that opening without a left cut.
@@ -1490,37 +1865,41 @@ impl<'a> Plan<'a> {
       }
     }
 
-    // Propagate the settled `compact` flags back onto every mark whose placement is compact.
+    // Propagate settled `compact` flags back onto every multi-line mark.
     for mark in &mut self.marks[marks_from..] {
       let phrase = *mark.payload();
       if matches!(phrase.ends, Ends::Opens | Ends::Closes)
-        && let Some(index) = placement_of(phrase.at)
+        && let Ok(slot_idx) = self.by_at.binary_search_by_key(&phrase.at, |&(key, _)| key)
       {
-        mark.payload_mut().compact = placements[index].compact;
+        let placement_idx = self.by_at[slot_idx].1;
+        mark.payload_mut().compact = self.placements[placement_idx].compact;
       }
     }
 
-    // Whether any BRACKET opens at a line, which is the only thing about the spans that the elision
-    // rule needs.
-    let mut opens: Vec<u64> = placements
-      .iter()
-      .filter(|placement| placement.closing.is_some())
-      .map(Placement::first)
-      .collect();
-    opens.sort_unstable();
-    let opens_a_bracket = |line: u64| opens.binary_search(&line).is_ok();
+    // Whether any bracket opens at a line.
+    self.opens.clear();
+    for index in 0..self.placements.len() {
+      let placement = self.placements[index];
+      if placement.closing.is_some() {
+        try_push(&mut self.opens, placement.first())?;
+      }
+    }
+    self.opens.sort_unstable();
 
     let excerpts_from = self.excerpts.len();
     let mut cursor = marks_from;
-    let mut above: Option<Line<'a>> = None;
-    for &anchor in &anchors {
+    let mut above: Option<Line<'_>> = None;
+    for anchor_idx in 0..self.anchors.len() {
+      let anchor_record = self.anchors[anchor_idx];
+      let anchor = anchor_record.resolve(source);
       let mut after = None;
       if let Some(previous) = above {
         let number = anchor.number();
+        let opens_here = self.opens.binary_search(&previous.number()).is_ok();
         match elide::between(
           previous.number(),
           number,
-          opens_a_bracket(previous.number()),
+          opens_here,
           context_before,
           context_after,
         ) {
@@ -1531,7 +1910,7 @@ impl<'a> Plan<'a> {
                 break;
               };
               line = next;
-              self.take_line(line, &mut cursor, None);
+              self.take_line(LineRecord::of(line), &mut cursor, None)?;
             }
           }
           elide::Between::Gap {
@@ -1544,7 +1923,7 @@ impl<'a> Plan<'a> {
                 break;
               };
               line = next;
-              self.take_line(line, &mut cursor, None);
+              self.take_line(LineRecord::of(line), &mut cursor, None)?;
             }
 
             let mut lead = anchor;
@@ -1559,7 +1938,7 @@ impl<'a> Plan<'a> {
             if lead.number() < number {
               let mut first_after_gap = gap;
               while lead.number() < number {
-                self.take_line(lead, &mut cursor, first_after_gap.take());
+                self.take_line(LineRecord::of(lead), &mut cursor, first_after_gap.take())?;
                 let Some(next) = source.line_after(lead) else {
                   break;
                 };
@@ -1580,14 +1959,14 @@ impl<'a> Plan<'a> {
           lead = before;
         }
         while lead.number() < anchor.number() {
-          self.take_line(lead, &mut cursor, None);
+          self.take_line(LineRecord::of(lead), &mut cursor, None)?;
           let Some(next) = source.line_after(lead) else {
             break;
           };
           lead = next;
         }
       }
-      self.take_line(anchor, &mut cursor, after);
+      self.take_line(anchor_record, &mut cursor, after)?;
       above = Some(anchor);
     }
 
@@ -1601,78 +1980,86 @@ impl<'a> Plan<'a> {
           break;
         };
         line = next;
-        self.take_line(line, &mut cursor, None);
+        self.take_line(LineRecord::of(line), &mut cursor, None)?;
       }
     }
 
     // ── The connectors ──────────────────────────────────────────────────────────────────────
     let connectors_from = self.connectors.len();
-    for placement in &placements {
+    for index in 0..self.placements.len() {
+      let placement = self.placements[index];
       let Some(closing) = placement.closing else {
         continue;
       };
-      self.connectors.push(Connector {
-        first: placement.first(),
-        last: closing.line().number(),
-        depth: placement.depth,
-        role: if placement.primary {
-          Role::PrimaryLabel
-        } else {
-          Role::SecondaryLabel
+      try_push(
+        &mut self.connectors,
+        Connector {
+          first: placement.first(),
+          last: closing.line.number,
+          depth: placement.depth,
+          role: if placement.primary {
+            Role::PrimaryLabel
+          } else {
+            Role::SecondaryLabel
+          },
+          compact: placement.compact,
         },
-        compact: placement.compact,
-      });
+      )?;
     }
 
     // Where the input sits among the others, and what its `-->` line points at: the caller's
-    // EARLIEST position in it, which is not the topmost line drawn. A multi-line span opening
-    // twenty lines above the primary would otherwise send an editor to a line nobody asked about.
-    let earliest = placements
+    // earliest position in it.
+    let earliest = self
+      .placements
       .iter()
       .min_by_key(|placement| placement.at)
       .expect("a block is built from at least one drawable position");
-    self.blocks.push(Block {
-      origin: leading.from.origin(),
+    let block = BlockRecord {
+      input: input_index,
       line: earliest.first(),
-      column: earliest.opening.at().column(),
+      column: earliest.opening_column,
       at: earliest.at,
       depth: deepest,
       excerpts: excerpts_from..self.excerpts.len(),
       connectors: connectors_from..self.connectors.len(),
-    });
+    };
+    try_push(&mut self.blocks, block)
   }
 
   /// Adds one drawn line, taking whatever marks belong to it.
-  ///
-  /// The marks are already in line order and the lines are added in line order, so one cursor walks
-  /// both — where asking "which marks are on this line" per line would be a scan of the marks per
-  /// line. A line between a span's ends takes none, which is why the range can be empty.
-  fn take_line(&mut self, line: Line<'a>, cursor: &mut usize, after: Option<u64>) {
+  fn take_line(
+    &mut self,
+    line: LineRecord,
+    cursor: &mut usize,
+    after: Option<u64>,
+  ) -> Result<(), RenderError> {
     let from = *cursor;
     while self
       .marks
       .get(*cursor)
-      .is_some_and(|mark| mark.payload().line == line.number())
+      .is_some_and(|mark| mark.payload().line == line.number)
     {
       *cursor += 1;
     }
-    self.excerpts.push(Excerpt {
-      line,
-      marks: from..*cursor,
-      after,
-    });
+    try_push(
+      &mut self.excerpts,
+      ExcerptRecord {
+        line,
+        marks: from..*cursor,
+        after,
+      },
+    )
   }
 }
 
 /// Resolves where a multi-line span finishes.
-///
-/// Kept as multi-line only if it really does finish on another line. Everything downstream — the
-/// column assignment, the lines shown after the opening, the corner arithmetic — reads
-/// `last > first` off this one place rather than re-deciding it.
-fn close<'a>(walk: &mut Walk<'a>, placement: &mut Placement<'a>) {
-  let closing = walk.close(&placement.opening);
-  if closing.line().number() > placement.opening.line().line().number() {
-    placement.closing = Some(closing);
+fn close(walk: &mut Walk<'_>, placement: &mut PlacementRecord) {
+  let closing = walk.close_span(placement.opening_span);
+  if closing.line().number() > placement.opening_line.number {
+    placement.closing = Some(ClosingRecord {
+      line: LineRecord::of(closing.line()),
+      covered: closing.covered(),
+    });
   }
 }
 
