@@ -32,8 +32,8 @@
 //!   frames the whole RENDER, so a second input is introduced inside the frame rather than opening
 //!   one of its own.
 //! - [`close_render`](Presentation::close_render), a method, and [`Drawn`] at it and at
-//!   [`help`](Presentation::help). A style that frames each block closes it before the help; one
-//!   that frames the render has to close it after, because the help is a row inside.
+//!   [`note`](Presentation::note). A style that frames each block closes it before the footer; one
+//!   that frames the render has to close it after, because the notes are rows inside.
 //!
 //! `Codespan` moved it **nowhere**. It is designed independently of the first two, it says
 //! something different from `Rustc` in eight of the thirteen methods, and the one capability it
@@ -58,7 +58,7 @@
 //! | [`header`](Presentation::header) | yes |
 //! | [`open_block`](Presentation::open_block) | yes, ignoring `gutter`; `first` is meaningful |
 //! | [`close_block`](Presentation::close_block) | yes, ignoring `gutter` |
-//! | [`help`](Presentation::help) | yes, ignoring `gutter` |
+//! | [`note`](Presentation::note) | yes, ignoring `gutter` |
 //! | [`close_render`](Presentation::close_render) | yes |
 //! | [`opens_in_margin`](Presentation::opens_in_margin) | yes, but vacuously — see below |
 //! | [`line_field`](Presentation::line_field) | **no** |
@@ -166,7 +166,7 @@ use super::{
   paint::Painter,
   render::{Block, Phrase},
 };
-use crate::{Diagnostic, Role};
+use crate::{Diagnostic, Note, NoteKind, Role};
 
 /// Which part of a bracket one row shows.
 ///
@@ -257,12 +257,7 @@ impl Standing {
 /// Two of the styles never read it: their frame is a block's, so a render with no block has
 /// nothing of theirs open in it either way. [`Ariadne`](super::ariadne::Ariadne)'s frame is the
 /// RENDER's, and both of the hooks that come after the last block have to know whether that frame
-/// exists — its help is a row inside the frame and its closing rule is the frame's bottom. Told
-/// only at the second of them, it draws the help against a wall nothing opened; told at neither,
-/// it draws the wall and no bottom.
-///
-/// One value handed to both, rather than the renderer declining to CALL the closing hook: the same
-/// fact reaching two hooks by two different mechanisms is the shape that lets them disagree.
+/// exists — its notes are rows inside the frame and its closing rule is the frame's bottom.
 ///
 /// [`Location::entire`]: crate::Location::entire
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +266,91 @@ pub(super) enum Drawn {
   Blocks,
   /// Nothing but the header, and whatever a style says after it.
   Nothing,
+}
+
+/// Which kind of footer row a presentation is drawing under a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FooterKind {
+  /// An informational note (`NoteKind::Note`).
+  Note,
+  /// An actionable help note (`NoteKind::Help`, or a suggestion message).
+  Help,
+  /// The documentation-address line drawn when `with_link_line(true)` is set and the code was not
+  /// linked.
+  See,
+}
+
+impl FooterKind {
+  /// Returns the [`Role`] this footer row is painted in.
+  pub(super) const fn role(self) -> Role {
+    match self {
+      Self::Help => Role::Help,
+      Self::Note | Self::See => Role::Note,
+    }
+  }
+
+  /// Returns the lowercase keyword (`"note"`, `"help"`, or `"see"`).
+  pub(super) const fn lower(self) -> &'static str {
+    match self {
+      Self::Note => "note",
+      Self::Help => "help",
+      Self::See => "see",
+    }
+  }
+
+  /// Returns the title-case keyword (`"Note"`, `"Help"`, or `"See"`).
+  pub(super) const fn title(self) -> &'static str {
+    match self {
+      Self::Note => "Note",
+      Self::Help => "Help",
+      Self::See => "See",
+    }
+  }
+}
+
+/// One footer row under a diagnostic: a note, a help line, a suggestion message, or a link line.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FooterRow<'a> {
+  pub(super) kind: FooterKind,
+  pub(super) text: &'a str,
+}
+
+impl<'a> FooterRow<'a> {
+  pub(super) const fn from_note(note: Note<'a>) -> Self {
+    let kind = match note.kind() {
+      NoteKind::Note => FooterKind::Note,
+      NoteKind::Help => FooterKind::Help,
+    };
+    Self {
+      kind,
+      text: note.text(),
+    }
+  }
+
+  pub(super) const fn help(text: &'a str) -> Self {
+    Self {
+      kind: FooterKind::Help,
+      text,
+    }
+  }
+
+  pub(super) const fn see(url: &'a str) -> Self {
+    Self {
+      kind: FooterKind::See,
+      text: url,
+    }
+  }
+}
+
+/// What immediately preceded a footer row under a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FooterContext {
+  /// No block has been drawn, so no render-level frame is open.
+  AfterHeader,
+  /// A source block immediately preceded this row inside an open frame.
+  AfterBlock,
+  /// Another footer row immediately preceded this row inside an open frame.
+  AfterNoteInFrame,
 }
 
 /// What a style is told about the line a multi-line span opens on.
@@ -446,9 +526,16 @@ impl<'m> Frame<'m> {
 pub(super) trait Presentation: fmt::Debug + Sync + RefUnwindSafe {
   /// The severity, the code and the message.
   ///
-  /// **Diverges:** `error[code]: message` on one line, against the code on a line of its own and
-  /// then a severity GLYPH — `×` — where the other writes the word.
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result;
+  /// `message` is passed separately so two-pass renderers (SVG) can supply a once-formatted string
+  /// without asking a caller's [`fmt::Display`] twice. `link`, when `Some`, wraps the code alone in
+  /// an OSC 8 hyperlink.
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result;
 
   /// Everything before an input's first source row.
   ///
@@ -569,12 +656,14 @@ pub(super) trait Presentation: fmt::Debug + Sync + RefUnwindSafe {
     phrase: Phrase<'_>,
   ) -> fmt::Result;
 
-  /// What the reader can do about it.
-  ///
-  /// **Diverges:** `= help:` aligned under the gutter, against `help:` at a fixed indent — the box
-  /// has closed by then, so there is no gutter left to align to — against a row *inside* a frame
-  /// that has not closed yet, which is the one that has to read [`Drawn`].
-  fn help(&self, paint: &mut Painter<'_>, gutter: u64, help: &str, drawn: Drawn) -> fmt::Result;
+  /// One footer row under a diagnostic: a note, a help line, a suggestion message, or a link line.
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    row: FooterRow<'_>,
+    context: FooterContext,
+  ) -> fmt::Result;
 
   /// Whatever closes the whole render, after the help.
   ///

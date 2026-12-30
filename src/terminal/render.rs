@@ -12,16 +12,16 @@ use super::{
   ariadne::Ariadne,
   codespan::Codespan,
   miette::Miette,
-  paint::{Ansi, Painter, Surface},
-  present::{Drawn, Frame, Onset, Part, Presentation, Standing},
+  paint::{Ansi, Indented, Painter, Surface},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Standing},
   rustc::Rustc,
   width::{Budget, Focus, Mark},
 };
 #[cfg(test)]
 use crate::RegionLine;
 use crate::{
-  Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide,
-  source::Walk,
+  Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide, link,
+  related, source::Walk,
 };
 
 /// Lifetime-free description of one resolved [`Line`], reconstructed in O(1) against its
@@ -124,6 +124,13 @@ struct BlockRecord {
   depth: u64,
   excerpts: core::ops::Range<usize>,
   connectors: core::ops::Range<usize>,
+}
+
+/// Lifetime-free record of one diagnostic in the walked tree.
+#[derive(Debug, Clone)]
+struct DiagnosticRecord {
+  blocks: core::ops::Range<usize>,
+  gutter: u64,
 }
 
 /// Internal classification of why a terminal or SVG render failed.
@@ -272,6 +279,8 @@ pub struct Scratch {
   plan: Plan,
   #[cfg(feature = "svg")]
   svg_message: String,
+  #[cfg(feature = "svg")]
+  svg_ends: Vec<usize>,
 }
 
 impl Scratch {
@@ -283,6 +292,8 @@ impl Scratch {
       plan: Plan::new(),
       #[cfg(feature = "svg")]
       svg_message: String::new(),
+      #[cfg(feature = "svg")]
+      svg_ends: Vec::new(),
     }
   }
 
@@ -290,7 +301,10 @@ impl Scratch {
   pub fn clear(&mut self) {
     self.plan.clear();
     #[cfg(feature = "svg")]
-    self.svg_message.clear();
+    {
+      self.svg_message.clear();
+      self.svg_ends.clear();
+    }
   }
 }
 
@@ -303,8 +317,8 @@ const _: fn() = || {
 /// A [`fmt::Display`] wrapper returned by [`Terminal::display`].
 ///
 /// Streams the render directly into the formatter without buffering an intermediate string; if the
-/// allocator refuses memory while building the plan, falls back to the headline and help followed
-/// by `(source not shown: out of memory)` rather than failing [`fmt::Display::fmt`].
+/// allocator refuses memory while building the plan, falls back to the render against no inputs
+/// followed by `(source not shown: out of memory)` rather than failing [`fmt::Display::fmt`].
 #[derive(Debug)]
 pub struct Rendered<'a, P> {
   terminal: &'a Terminal<P>,
@@ -332,15 +346,15 @@ impl<P: Palette> fmt::Display for Rendered<'_, P> {
       Err(RenderError::OutOfMemory) => {
         scratch.clear();
         let mut surface = Ansi::new(f);
-        let measure = self.terminal.measure();
-        self.terminal.emit(
-          &mut scratch.plan,
-          self.diagnostic,
-          self.inputs,
-          measure,
-          &mut surface,
-          self.terminal.capability,
-        )?;
+        let mut target = EmitTarget {
+          surface: &mut surface,
+          capability: self.terminal.capability,
+          #[cfg(feature = "svg")]
+          captured: None,
+        };
+        self
+          .terminal
+          .emit(&mut scratch.plan, self.diagnostic, &[], &mut target)?;
         f.write_str("(source not shown: out of memory)\n")
       }
       Err(err) => Err(err.into_fmt()),
@@ -528,6 +542,9 @@ pub struct Terminal<P> {
   width: u64,
   context_before: u64,
   context_after: u64,
+  related_depth: usize,
+  hyperlinks: bool,
+  link_line: bool,
   /// How the rows are drawn — see [`like_rustc`](Self::like_rustc).
   ///
   /// A value rather than a type parameter on `Terminal`, and a `&'static dyn` rather than an
@@ -578,6 +595,9 @@ impl Terminal<Theme> {
       width: Self::default_width(),
       context_before: 0,
       context_after: 0,
+      related_depth: Diagnostic::max_related_depth(),
+      hyperlinks: false,
+      link_line: false,
       presentation: &Rustc,
     }
   }
@@ -594,6 +614,9 @@ impl<P: Palette> Terminal<P> {
       width: Self::default_width(),
       context_before: 0,
       context_after: 0,
+      related_depth: Diagnostic::max_related_depth(),
+      hyperlinks: false,
+      link_line: false,
       presentation: &Rustc,
     }
   }
@@ -726,6 +749,40 @@ impl<P: Palette> Terminal<P> {
     self
   }
 
+  /// Sets how deep related diagnostics are drawn.
+  ///
+  /// Clamped to `0..=`[`Diagnostic::max_related_depth`] (default 8). `0` draws no related
+  /// diagnostics.
+  #[inline]
+  #[must_use]
+  pub fn with_related_depth(mut self, depth: usize) -> Self {
+    self.related_depth = depth.min(Diagnostic::max_related_depth());
+    self
+  }
+
+  /// Enables or disables OSC 8 hyperlinks around the diagnostic code when
+  /// [`Diagnostic::url`] is set and allowed.
+  ///
+  /// Defaults to `false`. Even when enabled, no hyperlink escape is emitted at
+  /// [`ColorCapability::None`].
+  #[inline]
+  #[must_use]
+  pub fn with_hyperlinks(mut self, hyperlinks: bool) -> Self {
+    self.hyperlinks = hyperlinks;
+    self
+  }
+
+  /// Enables or disables a trailing note line printing [`Diagnostic::url`] when the code was not
+  /// emitted as a hyperlink.
+  ///
+  /// Defaults to `false`.
+  #[inline]
+  #[must_use]
+  pub fn with_link_line(mut self, link_line: bool) -> Self {
+    self.link_line = link_line;
+    self
+  }
+
   /// Returns the display columns the marker row occupies for a single mark alone on one drawn line.
   ///
   /// Internal to tests: with windowed rows, a mark's rendered columns can depend on other marks on
@@ -847,6 +904,11 @@ impl<P: Palette> Terminal<P> {
   /// Sixteen times the cell ceiling, so a line reaches it only by averaging under one cell per
   /// sixteen bytes. Ordinary text does not come close: ASCII is one to one, CJK three bytes to two
   /// cells, a long emoji sequence far denser than that. A line that trips this was built to.
+  ///
+  /// The renderer reads 32 KiB on each side of what it shows. Where they take at least 4,096
+  /// cells, or the line ends before them, each cluster is drawn whole and each mark stands on its
+  /// text, and no single cluster is longer than 32 KiB. Below that, a cluster at the edge may be
+  /// drawn in part or left out.
   #[inline]
   #[must_use]
   pub const fn max_source_bytes() -> u64 {
@@ -1003,7 +1065,7 @@ impl<P: Palette> Terminal<P> {
   /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
   ///
   /// Matches [`render`](Self::render) when allocation succeeds, and if the allocator refuses
-  /// memory while building the plan, falls back to the headline and help followed by
+  /// memory while building the plan, falls back to the render against no inputs followed by
   /// `(source not shown: out of memory)` so `to_string()` and `format!` do not panic.
   #[inline]
   #[must_use]
@@ -1134,10 +1196,14 @@ impl<P: Palette> Terminal<P> {
   /// | `painty-text` | `Role::SourceText` |
   /// | `painty-primary`, `painty-secondary` | `Role::PrimaryLabel`, `Role::SecondaryLabel` |
   /// | `painty-help` | `Role::Help` |
+  /// | `painty-note` | `Role::Note` |
+  /// | `painty-insertion` | `Role::Insertion` |
+  /// | `painty-deletion` | `Role::Deletion` |
   ///
-  /// A role the palette asks nothing of gets no rule, which is what leaves `painty-text` free for
-  /// an embedder to claim. [`Style::background`](crate::Style::background) is the one property with
-  /// no equivalent — SVG text has no background, and drawing one means a rectangle as wide as a run
+  /// The stylesheet emits rules only for roles the image actually uses, and a role the palette
+  /// asks nothing of gets no rule, which is what leaves `painty-text` free for an embedder to
+  /// claim. [`Style::background`](crate::Style::background) is the one property with no
+  /// equivalent — SVG text has no background, and drawing one means a rectangle as wide as a run
   /// that has not been written yet — so it is dropped. None of painty's built-in themes sets one.
   ///
   /// # Two passes over the diagnostic, and exactly one formatting of its message
@@ -1256,55 +1322,59 @@ impl<P: Palette> Terminal<P> {
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> Result<(), RenderError> {
-    use super::svg::{Captured, Document, Extent, Verbatim, close_document, open_document};
+    use super::svg::{Captured, Document, Extent, close_document, open_document};
 
-    let Scratch { plan, svg_message } = scratch;
+    let Scratch {
+      plan,
+      svg_message,
+      svg_ends,
+    } = scratch;
     plan.clear();
+    svg_ends.clear();
 
-    // Format the caller's message once into the reusable scratch buffer, bounded by
-    // `max_svg_message_bytes` and fallible reservation.
+    // Format every drawn diagnostic's message once into the reusable scratch buffer, bounded by
+    // `max_svg_message_bytes` across the whole tree.
     let ceiling = usize::try_from(Self::max_svg_message_bytes()).unwrap_or(usize::MAX);
     let mut captured = Captured::new(svg_message, ceiling);
-    let formatted = fmt::Write::write_fmt(&mut captured, format_args!("{}", diagnostic.message()));
-    let message = captured.finish(formatted)?;
-    let verbatim = Verbatim(message);
-    let diagnostic = &diagnostic.saying(&verbatim);
+    related::walk(diagnostic, self.related_depth, |event| match event {
+      related::Event::Enter(current, _) => {
+        let formatted = fmt::Write::write_fmt(&mut captured, format_args!("{}", current.message()));
+        let end = captured.check_step(formatted)?;
+        try_push(svg_ends, end)
+      }
+      related::Event::Omitted(_) | related::Event::Leave => Ok(()),
+    })?;
+    let messages = captured.into_str();
 
-    let measure = self.measure();
-    let style = self.presentation;
-    plan.build(
-      diagnostic,
-      inputs,
-      measure,
-      style,
-      self.context_before,
-      self.context_after,
-    )?;
+    let config = BuildConfig {
+      measure: self.measure(),
+      style: self.presentation,
+      context_before: self.context_before,
+      context_after: self.context_after,
+      related_depth: self.related_depth,
+    };
+    plan.build(diagnostic, inputs, config)?;
 
     let mut extent = Extent::new();
+    let mut target = EmitTarget {
+      surface: &mut extent,
+      capability: ColorCapability::TrueColor,
+      captured: Some((messages, svg_ends.as_slice())),
+    };
     self
-      .emit(
-        plan,
-        diagnostic,
-        inputs,
-        measure,
-        &mut extent,
-        ColorCapability::TrueColor,
-      )
+      .emit(plan, diagnostic, inputs, &mut target)
       .map_err(|_| RenderError::Format)?;
-    let (cells, rows) = extent.finish();
+    let (cells, rows, used_roles) = extent.finish();
 
-    open_document(out, cells, rows, &self.palette).map_err(|_| RenderError::Format)?;
+    open_document(out, cells, rows, used_roles, &self.palette).map_err(|_| RenderError::Format)?;
     let mut document = Document::new(out);
+    let mut target = EmitTarget {
+      surface: &mut document,
+      capability: ColorCapability::TrueColor,
+      captured: Some((messages, svg_ends.as_slice())),
+    };
     self
-      .emit(
-        plan,
-        diagnostic,
-        inputs,
-        measure,
-        &mut document,
-        ColorCapability::TrueColor,
-      )
+      .emit(plan, diagnostic, inputs, &mut target)
       .map_err(|_| RenderError::Format)?;
     document.finish().map_err(|_| RenderError::Format)?;
     close_document(out).map_err(|_| RenderError::Format)
@@ -1319,36 +1389,118 @@ impl<P: Palette> Terminal<P> {
     surface: &mut dyn Surface,
     capability: ColorCapability,
   ) -> Result<(), RenderError> {
-    let measure = self.measure();
-    let style = self.presentation;
-    plan.build(
-      diagnostic,
-      inputs,
-      measure,
-      style,
-      self.context_before,
-      self.context_after,
-    )?;
+    let config = BuildConfig {
+      measure: self.measure(),
+      style: self.presentation,
+      context_before: self.context_before,
+      context_after: self.context_after,
+      related_depth: self.related_depth,
+    };
+    plan.build(diagnostic, inputs, config)?;
+    let mut target = EmitTarget {
+      surface,
+      capability,
+      #[cfg(feature = "svg")]
+      captured: None,
+    };
     self
-      .emit(plan, diagnostic, inputs, measure, surface, capability)
+      .emit(plan, diagnostic, inputs, &mut target)
       .map_err(|_| RenderError::Format)
   }
 
-  /// Streams a built [`Plan`] onto `surface` without allocating.
+  /// Streams a built [`Plan`] onto `target` without allocating.
   fn emit(
     &self,
     plan: &mut Plan,
     diagnostic: &Diagnostic<'_>,
     inputs: &[Input<'_>],
-    measure: Measure,
+    target: &mut EmitTarget<'_>,
+  ) -> fmt::Result {
+    let mut diag_index = 0usize;
+    related::walk(diagnostic, self.related_depth, |event| match event {
+      related::Event::Enter(current, depth) => {
+        let index = diag_index;
+        diag_index += 1;
+        #[cfg(feature = "svg")]
+        let message_slice = target.captured.map(|(text, ends)| {
+          let start = index.checked_sub(1).map_or(0, |prev| ends[prev]);
+          let end = ends[index];
+          &text[start..end]
+        });
+
+        let mut indented;
+        let surface: &mut dyn Surface = if depth > 0 {
+          indented = Indented::new(target.surface, depth * 2);
+          &mut indented
+        } else {
+          target.surface
+        };
+
+        #[cfg(feature = "svg")]
+        if let Some(captured) = message_slice {
+          let verbatim = super::svg::Verbatim(captured);
+          return self.emit_one(
+            plan,
+            EmitDiagnostic {
+              index,
+              diagnostic: current,
+              message: &verbatim,
+            },
+            inputs,
+            surface,
+            target.capability,
+          );
+        }
+
+        self.emit_one(
+          plan,
+          EmitDiagnostic {
+            index,
+            diagnostic: current,
+            message: current.message(),
+          },
+          inputs,
+          surface,
+          target.capability,
+        )
+      }
+      related::Event::Omitted(omitted_depth) => {
+        let mut indented = Indented::new(target.surface, omitted_depth * 2);
+        let mut paint = Painter::new(&mut indented, &self.palette, target.capability);
+        paint.styled(Role::Note, "(more related diagnostics not shown)")?;
+        paint.newline()
+      }
+      related::Event::Leave => Ok(()),
+    })
+  }
+
+  /// Streams one diagnostic from `plan` onto `surface` without allocating.
+  fn emit_one(
+    &self,
+    plan: &mut Plan,
+    current: EmitDiagnostic<'_>,
+    inputs: &[Input<'_>],
     surface: &mut dyn Surface,
     capability: ColorCapability,
   ) -> fmt::Result {
+    let measure = self.measure();
+    let diagnostic = current.diagnostic;
+    let message = current.message;
     let style = self.presentation;
-    let gutter = plan.gutter();
+    let (block_range, gutter) = plan
+      .diagnostics
+      .get(current.index)
+      .map_or((0..0, 1), |record| (record.blocks.clone(), record.gutter));
+    let link = if self.hyperlinks && capability != ColorCapability::None && surface.supports_links()
+    {
+      diagnostic.url().filter(|url| link::is_allowed(url))
+    } else {
+      None
+    };
+
     let mut paint = Painter::new(surface, &self.palette, capability);
 
-    style.header(&mut paint, diagnostic)?;
+    style.header(&mut paint, diagnostic, message, link)?;
 
     let Plan {
       blocks,
@@ -1359,7 +1511,8 @@ impl<P: Palette> Terminal<P> {
       ..
     } = plan;
 
-    for (index, block) in blocks.iter().enumerate() {
+    let diag_blocks = &blocks[block_range];
+    for (index, block) in diag_blocks.iter().enumerate() {
       let input = inputs[block.input];
       let header = Block {
         origin: input.origin(),
@@ -1452,17 +1605,73 @@ impl<P: Palette> Terminal<P> {
       style.close_block(&mut paint, gutter)?;
     }
 
-    let drawn = if blocks.is_empty() {
+    let drawn = if diag_blocks.is_empty() {
       Drawn::Nothing
     } else {
       Drawn::Blocks
     };
-    if let Some(help) = diagnostic.help() {
-      style.help(&mut paint, gutter, help, drawn)?;
+    let mut footer = match drawn {
+      Drawn::Blocks => FooterContext::AfterBlock,
+      Drawn::Nothing => FooterContext::AfterHeader,
+    };
+
+    for &note in diagnostic.notes() {
+      style.note(&mut paint, gutter, FooterRow::from_note(note), footer)?;
+      if footer == FooterContext::AfterBlock {
+        footer = FooterContext::AfterNoteInFrame;
+      }
     }
+
+    if self.link_line
+      && link.is_none()
+      && let Some(url) = diagnostic.url()
+    {
+      style.note(&mut paint, gutter, FooterRow::see(url), footer)?;
+      if footer == FooterContext::AfterBlock {
+        footer = FooterContext::AfterNoteInFrame;
+      }
+    }
+
+    for suggestion in diagnostic.suggestions() {
+      style.note(
+        &mut paint,
+        gutter,
+        FooterRow::help(suggestion.message()),
+        footer,
+      )?;
+      if footer == FooterContext::AfterBlock {
+        footer = FooterContext::AfterNoteInFrame;
+      }
+    }
+
     style.close_render(&mut paint, gutter, drawn)?;
     Ok(())
   }
+}
+
+/// Destination surface, capability, and optional SVG captured-message table for [`Terminal::emit`].
+struct EmitTarget<'a> {
+  surface: &'a mut dyn Surface,
+  capability: ColorCapability,
+  #[cfg(feature = "svg")]
+  captured: Option<(&'a str, &'a [usize])>,
+}
+
+/// One diagnostic entry handed to [`Terminal::emit_one`].
+struct EmitDiagnostic<'a> {
+  index: usize,
+  diagnostic: &'a Diagnostic<'a>,
+  message: &'a dyn fmt::Display,
+}
+
+/// Renderer configuration handed to [`Plan::build`].
+#[derive(Clone, Copy)]
+struct BuildConfig {
+  measure: Measure,
+  style: &'static dyn Presentation,
+  context_before: u64,
+  context_after: u64,
+  related_depth: usize,
 }
 
 /// How a line is measured, and what measuring it may spend.
@@ -1492,6 +1701,7 @@ impl Measure {
 /// aborting.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
+  diagnostics: Vec<DiagnosticRecord>,
   blocks: Vec<BlockRecord>,
   excerpts: Vec<ExcerptRecord>,
   marks: Vec<Mark<PhraseRecord>>,
@@ -1510,6 +1720,7 @@ pub(super) struct Plan {
 impl Plan {
   const fn new() -> Self {
     Self {
+      diagnostics: Vec::new(),
       blocks: Vec::new(),
       excerpts: Vec::new(),
       marks: Vec::new(),
@@ -1527,6 +1738,7 @@ impl Plan {
   }
 
   fn clear(&mut self) {
+    self.diagnostics.clear();
     self.blocks.clear();
     self.excerpts.clear();
     self.marks.clear();
@@ -1542,7 +1754,8 @@ impl Plan {
     self.opens.clear();
   }
 
-  /// Populates this plan from `diagnostic` and `inputs`, clearing any previous state first.
+  /// Populates this plan for `diagnostic` and every drawn related diagnostic against `inputs`,
+  /// clearing any previous state first.
   ///
   /// Every internal allocation uses fallible reservation and returns [`RenderError::OutOfMemory`]
   /// on refusal.
@@ -1550,12 +1763,37 @@ impl Plan {
     &mut self,
     diagnostic: &Diagnostic<'_>,
     inputs: &[Input<'_>],
-    measure: Measure,
-    style: &dyn Presentation,
-    context_before: u64,
-    context_after: u64,
+    config: BuildConfig,
   ) -> Result<(), RenderError> {
     self.clear();
+
+    related::walk(diagnostic, config.related_depth, |event| match event {
+      related::Event::Enter(current, _) => self.build_one(current, inputs, config),
+      related::Event::Omitted(_) | related::Event::Leave => Ok(()),
+    })?;
+
+    // Pre-reserve the connector margin buffer up to the widest block depth across the whole tree
+    // before emitting a single byte to the surface so OOM can never happen mid-render.
+    let max_depth = self
+      .blocks
+      .iter()
+      .map(|block| slot(block.depth))
+      .max()
+      .unwrap_or(0);
+    try_reserve_for(&mut self.margin, max_depth)?;
+    Ok(())
+  }
+
+  /// Builds the blocks and per-diagnostic gutter for one diagnostic in the walked tree.
+  fn build_one(
+    &mut self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    config: BuildConfig,
+  ) -> Result<(), RenderError> {
+    self.drawable.clear();
+    let blocks_from = self.blocks.len();
+    let excerpts_from = self.excerpts.len();
 
     let total_positions = 1usize.saturating_add(diagnostic.labels().len());
     try_reserve_for(&mut self.drawable, total_positions)?;
@@ -1603,37 +1841,30 @@ impl Plan {
       self.block(
         run..end,
         inputs,
-        measure,
-        style,
-        context_before,
-        context_after,
+        config.measure,
+        config.style,
+        config.context_before,
+        config.context_after,
       )?;
       run = end;
     }
 
-    // Order blocks by the earliest caller position in each input.
-    self.blocks.sort_unstable_by_key(|block| block.at);
+    // Order this diagnostic's blocks by the earliest caller position in each input.
+    self.blocks[blocks_from..].sort_unstable_by_key(|block| block.at);
 
-    // Pre-reserve the connector margin buffer up to the widest block depth before emitting a single
-    // byte to the surface so OOM can never happen mid-render.
-    let max_depth = self
-      .blocks
-      .iter()
-      .map(|block| slot(block.depth))
-      .max()
-      .unwrap_or(0);
-    try_reserve_for(&mut self.margin, max_depth)?;
-    Ok(())
-  }
-
-  /// How many cells the line-number field takes: the widest number this whole render will show.
-  fn gutter(&self) -> u64 {
-    self
-      .excerpts
+    let gutter = self.excerpts[excerpts_from..]
       .iter()
       .map(|excerpt| digits(excerpt.line.number))
       .max()
-      .unwrap_or(1)
+      .unwrap_or(1);
+
+    try_push(
+      &mut self.diagnostics,
+      DiagnosticRecord {
+        blocks: blocks_from..self.blocks.len(),
+        gutter,
+      },
+    )
   }
 
   /// Works out one input's block: where each of its spans is drawn, which lines that puts on the

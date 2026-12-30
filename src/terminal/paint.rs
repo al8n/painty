@@ -67,6 +67,21 @@ pub(super) trait Surface: fmt::Write {
   /// can exist, which is the same reason the SVG surface's class table is a `match` over [`Role`]
   /// rather than a lookup with a fallback.
   fn advance(&mut self, text: &str, cells: u64) -> fmt::Result;
+
+  /// Opens a hyperlink to `url` on surfaces that emit terminal hyperlinks.
+  fn open_link(&mut self, _url: &str) -> fmt::Result {
+    Ok(())
+  }
+
+  /// Closes the current hyperlink on surfaces that emit terminal hyperlinks.
+  fn close_link(&mut self) -> fmt::Result {
+    Ok(())
+  }
+
+  /// Returns whether this surface emits clickable hyperlinks for [`open_link`](Self::open_link).
+  fn supports_links(&self) -> bool {
+    false
+  }
 }
 
 /// The surface a terminal render is drawn on: text as it is, and a role as an SGR pair.
@@ -114,6 +129,125 @@ impl Surface for Ansi<'_> {
   #[inline]
   fn advance(&mut self, text: &str, _cells: u64) -> fmt::Result {
     self.out.write_str(text)
+  }
+
+  fn open_link(&mut self, url: &str) -> fmt::Result {
+    self.out.write_str("\x1b]8;;")?;
+    self.out.write_str(url)?;
+    self.out.write_str("\x1b\\")
+  }
+
+  fn close_link(&mut self) -> fmt::Result {
+    self.out.write_str("\x1b]8;;\x1b\\")
+  }
+
+  #[inline]
+  fn supports_links(&self) -> bool {
+    true
+  }
+}
+
+/// A surface adapter that prepends `indent` unstyled blanks before every non-empty row.
+///
+/// Deferring `open` while standing at the start of a row ensures both that the indent blanks land
+/// before any SGR or OSC 8 opener and that an empty row (such as the blank line in a `miette`
+/// header) receives no trailing spaces.
+pub(super) struct Indented<'a> {
+  inner: &'a mut dyn Surface,
+  indent: usize,
+  at_line_start: bool,
+  pending_open: Option<(Role, Style)>,
+  opened: bool,
+}
+
+impl<'a> Indented<'a> {
+  pub(super) fn new(inner: &'a mut dyn Surface, indent: usize) -> Self {
+    Self {
+      inner,
+      indent,
+      at_line_start: true,
+      pending_open: None,
+      opened: false,
+    }
+  }
+
+  fn flush_start(&mut self) -> fmt::Result {
+    if self.at_line_start && self.indent > 0 {
+      const BLANKS: &str = "                  ";
+      let mut remaining = self.indent;
+      while remaining > 0 {
+        let chunk = remaining.min(BLANKS.len());
+        self.inner.write_str(&BLANKS[..chunk])?;
+        remaining -= chunk;
+      }
+      self.at_line_start = false;
+    }
+    if let Some((role, style)) = self.pending_open.take() {
+      self.opened = true;
+      self.inner.open(role, style)?;
+    }
+    Ok(())
+  }
+}
+
+impl fmt::Write for Indented<'_> {
+  fn write_str(&mut self, text: &str) -> fmt::Result {
+    for (index, segment) in text.split('\n').enumerate() {
+      if index > 0 {
+        self.inner.write_char('\n')?;
+        self.at_line_start = true;
+      }
+      if !segment.is_empty() {
+        self.flush_start()?;
+        self.inner.write_str(segment)?;
+      }
+    }
+    Ok(())
+  }
+}
+
+impl Surface for Indented<'_> {
+  fn open(&mut self, role: Role, style: Style) -> fmt::Result {
+    if self.at_line_start && self.indent > 0 {
+      self.pending_open = Some((role, style));
+      self.opened = false;
+      return Ok(());
+    }
+    self.opened = true;
+    self.inner.open(role, style)
+  }
+
+  fn close(&mut self, role: Role, style: Style) -> fmt::Result {
+    self.pending_open = None;
+    if self.opened {
+      self.opened = false;
+      self.inner.close(role, style)
+    } else {
+      Ok(())
+    }
+  }
+
+  fn advance(&mut self, text: &str, cells: u64) -> fmt::Result {
+    if !text.is_empty() || cells > 0 {
+      self.flush_start()?;
+      self.inner.advance(text, cells)
+    } else {
+      Ok(())
+    }
+  }
+
+  fn open_link(&mut self, url: &str) -> fmt::Result {
+    self.flush_start()?;
+    self.inner.open_link(url)
+  }
+
+  fn close_link(&mut self) -> fmt::Result {
+    self.inner.close_link()
+  }
+
+  #[inline]
+  fn supports_links(&self) -> bool {
+    self.inner.supports_links()
   }
 }
 
@@ -197,6 +331,25 @@ impl<'a> Painter<'a> {
   /// nothing.
   pub(super) fn styled(&mut self, role: Role, text: &str) -> fmt::Result {
     self.styled_with(role, |shown| fmt::Write::write_str(shown, text))
+  }
+
+  /// Writes `text` styled in `role`, optionally wrapped in an OSC 8 hyperlink to `link`.
+  ///
+  /// When `link` is `Some`, the closing hyperlink sequence is always offered even if opening or
+  /// writing `text` failed, matching the balance discipline of [`styled_with`](Self::styled_with).
+  pub(super) fn styled_linked(
+    &mut self,
+    role: Role,
+    text: &str,
+    link: Option<&str>,
+  ) -> fmt::Result {
+    let Some(url) = link else {
+      return self.styled(role, text);
+    };
+    let opened = self.out.open_link(url);
+    let written = opened.and_then(|()| self.styled(role, text));
+    let closed = self.out.close_link();
+    written.and(closed)
   }
 
   /// Writes `number` in the style the palette gives `role` without heap allocation.

@@ -843,9 +843,10 @@ fn rendering_is_total() {
     ),
   ];
 
+  let notes = [crate::Note::help("do this")];
   for (text, primary, why) in cases {
     let bare = Diagnostic::new("mylang::test::rule", Severity::Advice, &message, primary);
-    for diagnostic in [bare, bare.with_primary_label("here").with_help("do this")] {
+    for diagnostic in [bare, bare.with_primary_label("here").with_notes(&notes)] {
       let out = render(&diagnostic, text);
       assert!(!out.is_empty(), "{why}: nothing was written");
       assert!(out.ends_with('\n'), "{why}: no trailing newline\n{out:?}");
@@ -3124,7 +3125,13 @@ impl Recorder {
 }
 
 impl super::present::Presentation for Recorder {
-  fn header(&self, _: &mut super::paint::Painter<'_>, _: &Diagnostic<'_>) -> core::fmt::Result {
+  fn header(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: &Diagnostic<'_>,
+    _: &dyn core::fmt::Display,
+    _: Option<&str>,
+  ) -> core::fmt::Result {
     Ok(())
   }
 
@@ -3211,12 +3218,12 @@ impl super::present::Presentation for Recorder {
     Ok(())
   }
 
-  fn help(
+  fn note(
     &self,
     _: &mut super::paint::Painter<'_>,
     _: u64,
-    _: &str,
-    _: super::present::Drawn,
+    _: super::present::FooterRow<'_>,
+    _: super::present::FooterContext,
   ) -> core::fmt::Result {
     Ok(())
   }
