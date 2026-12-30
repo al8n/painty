@@ -226,6 +226,7 @@ fn corpus() -> Vec<Case> {
     intact: vec![HOSTILE.to_owned()],
   });
 
+  let hostile_notes = [painty::Note::help(HOSTILE)];
   cases.push(Case {
     what: "the help",
     document: render(
@@ -235,7 +236,7 @@ fn corpus() -> Vec<Case> {
         &"plain",
         Location::new(0, Span::new(0, 2)),
       )
-      .with_help(HOSTILE),
+      .with_notes(&hostile_notes),
       &[Input::new(Source::new(plain))],
     ),
     intact: vec![HOSTILE.to_owned()],
@@ -254,7 +255,7 @@ fn corpus() -> Vec<Case> {
       )
       .with_primary_label(HOSTILE)
       .with_labels(&both)
-      .with_help(HOSTILE),
+      .with_notes(&hostile_notes),
       &[
         Input::new(Source::new(&one_line)).with_origin(HOSTILE),
         Input::new(Source::new(&one_line)).with_origin(HOSTILE),

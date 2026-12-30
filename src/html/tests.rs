@@ -1,7 +1,7 @@
 use core::fmt::Write as _;
 
 use super::Html;
-use crate::{Diagnostic, Input, Location, Severity, Source, Span};
+use crate::{Diagnostic, Input, Location, Note, Severity, Source, Span};
 
 /// The harness is a `std` program whatever the crate under it is, so the string these render into
 /// comes from there rather than from `alloc`, which this crate does not enable.
@@ -39,8 +39,9 @@ fn a_zero_width_span_is_an_empty_element_rather_than_a_widened_one() {
 #[test]
 fn a_diagnostic_naming_nothing_drawable_still_renders_its_header_and_help() {
   let message = "the whole document is wrong";
-  let diagnostic = Diagnostic::new("code", Severity::Warning, &message, Location::entire(0))
-    .with_help("start again");
+  let notes = [Note::help("start again")];
+  let diagnostic =
+    Diagnostic::new("code", Severity::Warning, &message, Location::entire(0)).with_notes(&notes);
   let out = render(&diagnostic, &[Input::new(Source::new("anything"))]);
 
   assert!(

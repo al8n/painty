@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use painty::{Diagnostic, Label, Location, PathSegment, Severity, Span};
+use painty::{Diagnostic, Label, Location, Note, PathSegment, Severity, Span};
 
 /// The document both consumer suites report against.
 ///
@@ -73,6 +73,7 @@ impl DuplicateField {
 
   /// painty's view of this error.
   pub fn diagnostic<'a>(&'a self, labels: &'a [Label<'a>]) -> Diagnostic<'a> {
+    const NOTES: [Note<'static>; 1] = [Note::help("rename one of the two definitions")];
     Diagnostic::new(
       "mylang::schema::duplicate-field",
       Severity::Error,
@@ -82,7 +83,7 @@ impl DuplicateField {
     .with_primary_label("redefined here")
     .with_labels(labels)
     .with_path(self.path)
-    .with_help("rename one of the two definitions")
+    .with_notes(&NOTES)
   }
 }
 

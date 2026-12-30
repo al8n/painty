@@ -22,7 +22,7 @@
 
 #![allow(dead_code)]
 
-use painty::{Diagnostic, Input, Location, Severity, Source, Span};
+use painty::{Diagnostic, Input, Location, Note, Severity, Source, Span};
 
 /// A diagnostic and the inputs it points into, under the name its file takes.
 pub struct Specimen {
@@ -39,6 +39,7 @@ impl Specimen {
 
 /// One primary label on one line, plus help. The shape the `render_svg` doc-comment uses.
 fn duplicate_field(_: &'static str) -> Diagnostic<'static> {
+  const NOTES: [Note<'static>; 1] = [Note::help("rename one of them, or remove the second")];
   Diagnostic::new(
     "mylang::schema::duplicate-field",
     Severity::Error,
@@ -46,7 +47,7 @@ fn duplicate_field(_: &'static str) -> Diagnostic<'static> {
     Location::new(0, Span::new(15, 20)),
   )
   .with_primary_label("redefined here")
-  .with_help("rename one of them, or remove the second")
+  .with_notes(&NOTES)
 }
 
 /// A warning with no help: severity changes the header's class and nothing else.
@@ -77,6 +78,7 @@ fn wide_glyphs(_: &'static str) -> Diagnostic<'static> {
 
 /// Advice, four source lines, and a span on the third — so the anchor walk has somewhere to go.
 fn naming_advice(_: &'static str) -> Diagnostic<'static> {
+  const NOTES: [Note<'static>; 1] = [Note::help("`y` appears twice in this function")];
   Diagnostic::new(
     "mylang::style::naming",
     Severity::Advice,
@@ -84,7 +86,7 @@ fn naming_advice(_: &'static str) -> Diagnostic<'static> {
     Location::new(0, Span::new(30, 31)),
   )
   .with_primary_label("consider a longer name")
-  .with_help("`y` appears twice in this function")
+  .with_notes(&NOTES)
 }
 
 pub const SPECIMENS: &[Specimen] = &[

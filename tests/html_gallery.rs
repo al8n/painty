@@ -196,10 +196,11 @@ fn every_specimen_is_html_a_parser_that_is_not_ours_accepts() {
           "{what}: the primary label `{label}` is not in the document's text"
         );
       }
-      if let Some(help) = diagnostic.help() {
+      for note in diagnostic.notes() {
         assert!(
-          parsed.text.contains(help),
-          "{what}: the help `{help}` is not in the document's text"
+          parsed.text.contains(note.text()),
+          "{what}: the note `{}` is not in the document's text",
+          note.text()
         );
       }
     }
@@ -222,6 +223,7 @@ fn caller_text_that_looks_like_markup_comes_back_as_text() {
   let what = "every sink at once, with markup in the caller's text";
   let source = format!("{HOSTILE_LINE}\n");
   let labels = [Label::new(Location::new(0, Span::new(0, 3)), HOSTILE)];
+  let notes = [painty::Note::help(HOSTILE)];
   let document = render(
     &Diagnostic::new(
       HOSTILE,
@@ -231,7 +233,7 @@ fn caller_text_that_looks_like_markup_comes_back_as_text() {
     )
     .with_primary_label(HOSTILE)
     .with_labels(&labels)
-    .with_help(HOSTILE),
+    .with_notes(&notes),
     &[Input::new(Source::new(&source)).with_origin(HOSTILE)],
   );
 
