@@ -221,41 +221,34 @@ impl<'a> LineCells<'a> {
     columns.end - columns.start
   }
 
-  // Return the first cluster at or after the cluster holding `from` that occupies at least one
-  // display cell, scanning within `budget_bytes`, or `None` when none exists within the budget.
-  pub(crate) fn first_cell_offset(&self, from: usize, budget_bytes: u64) -> Option<usize> {
+  /// Returns whether `at` begins a grapheme cluster with at least one display cell within
+  /// `budget_bytes`.
+  pub(crate) fn starts_visible_cluster(&self, at: usize, budget_bytes: u64) -> bool {
     let text = self.line.text();
     let cap = usize::try_from(budget_bytes).unwrap_or(usize::MAX);
-    if cap == 0 {
-      return None;
+    if at >= text.len() || at >= cap || !text.is_char_boundary(at) {
+      return false;
     }
-    let mut offset = from.min(text.len());
-    while offset > 0 && !text.is_char_boundary(offset) {
-      offset -= 1;
+    let mut end = cap.min(text.len());
+    while end > at && !text.is_char_boundary(end) {
+      end -= 1;
     }
-    let (mut win_lo, mut win_hi) = if text.len() <= cap {
-      (0, text.len())
-    } else if offset <= cap {
-      (0, cap)
-    } else {
-      let half = cap / 2;
-      let lo = offset.saturating_sub(half).min(text.len() - cap);
-      (lo, lo + cap)
+    if at >= end {
+      return false;
+    }
+    let window = &text[..end];
+    let mut cursor = GraphemeCursor::new(at, window.len(), true);
+    if !cursor.is_boundary(window, 0).unwrap_or(false) {
+      return false;
+    }
+    let Some(cluster_end) = cursor.next_boundary(window, 0).ok().flatten() else {
+      return false;
     };
-    while win_lo < offset && !text.is_char_boundary(win_lo) {
-      win_lo += 1;
+    if end < text.len() && cluster_end == end {
+      return false;
     }
-    while win_hi > offset && !text.is_char_boundary(win_hi) {
-      win_hi -= 1;
-    }
-    let window = &text[win_lo..win_hi];
-    let start = cluster_start_at(window, offset - win_lo);
-    for unit in Units::from_column(&window[start..], self.tab_width, 1) {
-      if unit.cells > 0 {
-        return Some(win_lo + start + unit.start);
-      }
-    }
-    None
+    let cluster = &window[at..cluster_end];
+    cluster == "\t" || width_of(cluster) > 0
   }
 
   /// Writes the line as a terminal is to draw it: tabs expanded to spaces, control characters
