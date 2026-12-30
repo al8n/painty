@@ -463,8 +463,8 @@ impl<'a> LineCells<'a> {
     for mark in &marks[1..] {
       let focus = mark.focus_byte();
       let outside = match mark.focus {
-        Focus::Start => mark.within.end < safe_lo || mark.within.start > safe_hi,
-        Focus::End => focus < safe_lo || focus > safe_hi,
+        Focus::Whole => mark.within.end < safe_lo || mark.within.start > safe_hi,
+        Focus::First | Focus::Last => focus < safe_lo || focus > safe_hi,
       };
       if outside {
         continue;
@@ -786,12 +786,14 @@ pub(crate) struct Budget {
 /// Which part of a [`Mark`] row windowing centers on when a long line must be cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
-  /// Focus on the mark's covered span from its start (the default for single-line and opening
-  /// marks).
-  Start,
+  /// Focus on the mark's entire covered span (used for single-line marks).
+  Whole,
+  /// Focus on the first grapheme cluster covered by the mark (used for multi-line opening marks
+  /// whose covered suffix runs to the end of the line).
+  First,
   /// Focus on the last grapheme cluster covered by the mark (used for multi-line closing marks
   /// whose covered prefix starts at byte 0 of the line).
-  End,
+  Last,
 }
 
 /// One span to be marked on a line, whatever the caller needs to remember about it, and the display
@@ -804,7 +806,7 @@ pub(crate) enum Focus {
 pub(crate) struct Mark<T> {
   /// The bytes to mark, as the caller knows them: absolute, and not yet clamped to any line.
   covered: Span,
-  /// Which end of `covered` windowing keeps visible when the line does not fit.
+  /// Which part of `covered` windowing keeps visible when the line does not fit.
   focus: Focus,
   /// Those bytes as the walk compares them — line-relative and clamped in. Set by
   /// [`LineCells::place_marks`], which is the only thing that knows which line this is against.
@@ -824,10 +826,11 @@ pub(crate) struct Mark<T> {
 }
 
 impl<T> Mark<T> {
-  /// A mark over `covered`, not yet placed, focusing from the start of `covered`.
+  /// A mark over `covered`, not yet placed, focusing on the whole covered span.
+  #[cfg(test)]
   #[inline]
   pub(crate) const fn new(covered: Span, payload: T) -> Self {
-    Self::with_focus(covered, Focus::Start, payload)
+    Self::with_focus(covered, Focus::Whole, payload)
   }
 
   /// A mark over `covered` with an explicit windowing [`Focus`].
@@ -850,8 +853,8 @@ impl<T> Mark<T> {
   #[inline]
   const fn focus_byte(&self) -> usize {
     match self.focus {
-      Focus::Start => self.within.start,
-      Focus::End => self.within.end,
+      Focus::Whole | Focus::First => self.within.start,
+      Focus::Last => self.within.end,
     }
   }
 
@@ -1091,7 +1094,7 @@ fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>)
   let lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
   let hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
   match mark.focus {
-    Focus::Start => {
+    Focus::Whole => {
       let start = cluster_start_at(safe, lo);
       let end = if hi == lo {
         next_cluster(safe, start).unwrap_or(start)
@@ -1100,7 +1103,12 @@ fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>)
       };
       (start, end)
     }
-    Focus::End => {
+    Focus::First => {
+      let start = cluster_start_at(safe, lo);
+      let end = next_cluster(safe, start).unwrap_or(start);
+      (start, end)
+    }
+    Focus::Last => {
       if mark.within.start == mark.within.end {
         let start = cluster_start_at(safe, hi);
         let end = next_cluster(safe, start).unwrap_or(start);

@@ -830,8 +830,6 @@ fn pin<'a>(_witness: &'a ()) {
     let _: fn(Terminal<Theme>, Ordinal) -> Terminal<Theme> = Terminal::<Theme>::with_width;
     let _: fn(Terminal<Theme>, Ordinal, Ordinal) -> Terminal<Theme> =
       Terminal::<Theme>::with_context_lines;
-    let _: fn(&Terminal<Theme>, RegionLine<'a>) -> core::ops::Range<Ordinal> =
-      Terminal::<Theme>::underline;
     // The ceiling on a drawn row is a distance across that same geometry, so it is rule 1 for the
     // same reason the tab width is — and it is the one number the output-size contract rests on.
     let _: fn() -> Ordinal = Terminal::<Theme>::max_rendered_width;

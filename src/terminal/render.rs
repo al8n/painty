@@ -472,28 +472,12 @@ impl<P: Palette> Terminal<P> {
     self
   }
 
-  /// Returns the display columns the marker row occupies for one drawn line.
+  /// Returns the display columns the marker row occupies for a single mark alone on one drawn line.
   ///
-  /// Answers for a mark that is alone on its line; when another mark on the same line shifts the
-  /// row's window during [`render`](Self::render), the rendered column can differ.
-  ///
-  /// # Why this is public
-  ///
-  /// It is the renderer's geometry, and geometry has to be assertable *before* it becomes a
-  /// string. A test that could only read the finished output would be a golden, and a golden
-  /// records whatever the code did on the day it was written — which is how an expectation ends up
-  /// agreeing with a defect. The renderer and its invariants call this same function.
-  ///
-  /// Never empty: a zero-width span is a caret, and a caret a reader cannot see is not a caret.
-  ///
-  /// Confined to the drawable window, and confined by the WALK rather than by clipping its result:
-  /// asking for exact columns first and cutting them down afterwards costs work proportional to the
-  /// whole line to place a caret that ends up under the elision mark. `marks_within` stops at the
-  /// ceiling, so a span out past it costs the window and not the file.
-  ///
-  /// A span reaching past the drawn text is marked over the `…`, which is where a reader should
-  /// look for the rest of it.
-  pub fn underline(&self, drawn: RegionLine<'_>) -> core::ops::Range<u64> {
+  /// Internal to tests: with windowed rows, a mark's rendered columns can depend on other marks on
+  /// the same line and on whether it opens or closes a multi-line span.
+  #[cfg(test)]
+  pub(super) fn underline(&self, drawn: RegionLine<'_>) -> core::ops::Range<u64> {
     let measure = self.measure();
     let mut marks = [Mark::new(drawn.covered(), ())];
     measure
@@ -1393,13 +1377,14 @@ impl<'a> Plan<'a> {
     // ── What is marked, and on which line ───────────────────────────────────────────────────
     let marks_from = self.marks.len();
     for placement in &placements {
-      let ends = if placement.closing.is_some() {
-        Ends::Opens
+      let (ends, focus) = if placement.closing.is_some() {
+        (Ends::Opens, Focus::First)
       } else {
-        Ends::Whole
+        (Ends::Whole, Focus::Whole)
       };
-      self.marks.push(Mark::new(
+      self.marks.push(Mark::with_focus(
         placement.opening.line().covered(),
+        focus,
         Phrase {
           // A label is said once, where the span closes. An opening that repeated it would say one
           // thing twice about one span and leave a reader looking for the difference.
@@ -1419,7 +1404,7 @@ impl<'a> Plan<'a> {
       if let Some(closing) = placement.closing {
         self.marks.push(Mark::with_focus(
           closing.covered(),
-          Focus::End,
+          Focus::Last,
           Phrase {
             text: placement.text,
             primary: placement.primary,
@@ -1725,7 +1710,7 @@ pub(super) fn fill(
 /// A marker range that a reader can see.
 ///
 /// A zero-width span is a caret, and a caret of no cells is not a caret. Shared by
-/// [`Terminal::underline`] and the row that draws it so the two cannot disagree about it.
+/// `Terminal::underline` (in tests) and the row that draws it so the two cannot disagree about it.
 pub(super) fn never_empty(columns: core::ops::Range<u64>) -> core::ops::Range<u64> {
   if columns.end > columns.start {
     columns

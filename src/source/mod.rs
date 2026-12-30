@@ -766,6 +766,14 @@ impl<'a> Source<'a> {
   }
 }
 
+#[cfg(feature = "terminal")]
+#[derive(Debug, Clone, Copy)]
+struct IndexedCursor {
+  slot: usize,
+  offset: usize,
+  column: u64,
+}
+
 /// Resolves a set of spans against one text in a single forward walk.
 ///
 /// # What it is for
@@ -797,14 +805,6 @@ impl<'a> Source<'a> {
 /// stop of a whole block is visited in one ascending order, and `html` is allocation-free — it has
 /// no heap, so it opens and closes each span in turn and pays a restart wherever a later-starting
 /// span ends before an earlier one. Totality is what makes that a cost rather than a defect.
-#[cfg(feature = "terminal")]
-#[derive(Debug, Clone, Copy)]
-struct IndexedCursor {
-  slot: usize,
-  offset: usize,
-  column: u64,
-}
-
 #[cfg(any(feature = "terminal", feature = "html"))]
 pub(crate) struct Walk<'a> {
   source: Source<'a>,
