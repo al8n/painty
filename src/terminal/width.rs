@@ -221,20 +221,38 @@ impl<'a> LineCells<'a> {
     columns.end - columns.start
   }
 
-  // Return the first cluster at or after `from` that occupies at least one display cell, scanning
-  // within `budget_bytes`, or `None` when no cluster with a cell exists within the budget.
+  // Return the first cluster at or after the cluster holding `from` that occupies at least one
+  // display cell, scanning within `budget_bytes`, or `None` when none exists within the budget.
   pub(crate) fn first_cell_offset(&self, from: usize, budget_bytes: u64) -> Option<usize> {
     let text = self.line.text();
-    let start = from.min(text.len());
     let cap = usize::try_from(budget_bytes).unwrap_or(usize::MAX);
-    let mut end = start.saturating_add(cap).min(text.len());
-    while end > start && !text.is_char_boundary(end) {
-      end -= 1;
+    if cap == 0 {
+      return None;
     }
-    let slice = &text[start..end];
-    for unit in Units::from_column(slice, self.tab_width, 1) {
+    let mut offset = from.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+      offset -= 1;
+    }
+    let (mut win_lo, mut win_hi) = if text.len() <= cap {
+      (0, text.len())
+    } else if offset <= cap {
+      (0, cap)
+    } else {
+      let half = cap / 2;
+      let lo = offset.saturating_sub(half).min(text.len() - cap);
+      (lo, lo + cap)
+    };
+    while win_lo < offset && !text.is_char_boundary(win_lo) {
+      win_lo += 1;
+    }
+    while win_hi > offset && !text.is_char_boundary(win_hi) {
+      win_hi -= 1;
+    }
+    let window = &text[win_lo..win_hi];
+    let start = cluster_start_at(window, offset - win_lo);
+    for unit in Units::from_column(&window[start..], self.tab_width, 1) {
       if unit.cells > 0 {
-        return Some(start + unit.start);
+        return Some(win_lo + start + unit.start);
       }
     }
     None
@@ -439,22 +457,42 @@ impl<'a> LineCells<'a> {
     let slice = &text[slice_lo..slice_hi];
 
     // Drop the first grapheme cluster on a left byte cut and the last on a right byte cut, because
-    // a byte cap can land inside a multi-codepoint cluster.
+    // a byte cap can land inside a multi-codepoint cluster. For a cut at a regional indicator,
+    // count preceding regional indicators so flag pairing is preserved across the cut.
     let safe_start = if left_byte_cut && !slice.is_empty() {
-      GraphemeCursor::new(0, slice.len(), true)
-        .next_boundary(slice, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(slice.len())
+      if slice.chars().next().is_some_and(is_regional_indicator) {
+        let preceding = text[..slice_lo]
+          .chars()
+          .rev()
+          .take_while(|&ch| is_regional_indicator(ch))
+          .count();
+        if preceding % 2 == 1 {
+          let pair_slice = &text[slice_lo - 4..slice_hi];
+          GraphemeCursor::new(0, pair_slice.len(), true)
+            .next_boundary(pair_slice, 0)
+            .ok()
+            .flatten()
+            .map_or(slice.len(), |end| end.saturating_sub(4))
+        } else {
+          0
+        }
+      } else {
+        GraphemeCursor::new(0, slice.len(), true)
+          .next_boundary(slice, 0)
+          .ok()
+          .flatten()
+          .unwrap_or(slice.len())
+      }
     } else {
       0
     };
     let safe_end = if right_byte_cut && safe_start < slice.len() {
-      GraphemeCursor::new(slice.len(), slice.len(), true)
-        .prev_boundary(slice, 0)
+      let tail = &slice[safe_start..];
+      GraphemeCursor::new(tail.len(), tail.len(), true)
+        .prev_boundary(tail, 0)
         .ok()
         .flatten()
-        .unwrap_or(safe_start)
+        .map_or(safe_start, |end| safe_start + end)
     } else {
       slice.len()
     };
@@ -1133,6 +1171,11 @@ fn prev_cluster(safe: &str, pos: usize) -> Option<usize> {
     .prev_boundary(safe, 0)
     .ok()
     .flatten()
+}
+
+#[inline]
+const fn is_regional_indicator(ch: char) -> bool {
+  matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
 }
 
 fn has_cells(slice: &str, tab_width: u64) -> bool {

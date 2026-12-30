@@ -1262,3 +1262,305 @@ fn zero_width_clusters_do_not_hide_marks_or_cost_an_ellipsis() {
     );
   }
 }
+
+#[test]
+fn left_byte_cut_preserves_flag_pairing() {
+  let message = "flag cut";
+
+  // 1. 8,192 flags + `"abcd"` (65,540 bytes > 64 KiB cap): the left byte cut lands at byte 4,
+  //    halfway through the first `"🇦🇺"`. Skipping that one regional indicator preserves the
+  //    `"🇦🇺"` pairing across the window instead of shifting every flag to `"🇺🇦"`.
+  {
+    let text = format!("{}abcd", "🇦🇺".repeat(8192));
+    let diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(32_776, 32_784)),
+    )
+    .with_primary_label("flag");
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(4)
+      .render(&diag, &[Input::new(Source::new(&text))], &mut out)
+      .expect("writable");
+    let (src, mark) = rustc_source_and_caret(&out);
+    assert_eq!(src, "…🇦🇺…", "wrong flag pairing at left cut:\n{out}");
+    assert!(displayed_cells(src) <= 4);
+    assert_aligned(src, mark, "🇦🇺", '^', "8192 flags + abcd width 4");
+  }
+
+  // 2. 8,193 flags (65,544 bytes > 64 KiB cap) with distinct flags at even and odd indices, plus a
+  //    variant with a 4-byte suffix so the left byte cut lands on both even and odd counts of
+  //    preceding regional indicators.
+  {
+    let mut bare = String::with_capacity(8193 * 8);
+    for idx in 0..8193 {
+      match idx {
+        4096 => bare.push_str("🇫🇷"),
+        4097 => bare.push_str("🇩🇪"),
+        4098 => bare.push_str("🇯🇵"),
+        _ => bare.push_str("🇦🇺"),
+      }
+    }
+    let with_tail = format!("{bare}abcd");
+
+    let cases: [(&str, &str, Span, &str, u64); 6] = [
+      // Even flag (4098) and odd flag (4097) on bare 8,193 flags (left cut on even RI count).
+      (
+        "bare 8193 even flag 4098 w=4",
+        &bare,
+        Span::new(4098 * 8, 4099 * 8),
+        "🇯🇵",
+        4,
+      ),
+      (
+        "bare 8193 odd flag 4097 w=4",
+        &bare,
+        Span::new(4097 * 8, 4098 * 8),
+        "🇩🇪",
+        4,
+      ),
+      // Mark starting on the second regional indicator of even flag 4096 (left cut at byte 4, odd
+      // preceding RI count).
+      (
+        "bare 8193 even flag 4096 odd-RI cut w=4",
+        &bare,
+        Span::new(4096 * 8 + 4, 4097 * 8),
+        "🇫🇷",
+        4,
+      ),
+      // 8,193 flags + `"abcd"`: odd flag 4097 hits even cut (byte 8); even flag 4098 hits odd cut
+      // (byte 12).
+      (
+        "8193+abcd odd flag 4097 even cut w=4",
+        &with_tail,
+        Span::new(4097 * 8, 4098 * 8),
+        "🇩🇪",
+        4,
+      ),
+      (
+        "8193+abcd even flag 4098 odd cut w=4",
+        &with_tail,
+        Span::new(4098 * 8, 4099 * 8),
+        "🇯🇵",
+        4,
+      ),
+      (
+        "8193+abcd even flag 4098 odd cut w=140",
+        &with_tail,
+        Span::new(4098 * 8, 4099 * 8),
+        "🇯🇵",
+        140,
+      ),
+    ];
+
+    for (label, text, span, expected_flag, width) in cases {
+      let diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, span))
+        .with_primary_label("flag");
+      let mut out = String::new();
+      Terminal::plain()
+        .with_width(width)
+        .render(&diag, &[Input::new(Source::new(text))], &mut out)
+        .expect("writable");
+      let (src, mark) = rustc_source_and_caret(&out);
+      assert!(
+        displayed_cells(src) <= width,
+        "{label}: width exceeded {width}: {src:?}"
+      );
+      assert!(
+        src.contains(expected_flag),
+        "{label}: expected {expected_flag} intact in {src:?}\n{out}"
+      );
+      let body: Vec<char> = src.trim_matches('…').chars().collect();
+      let (pairs, remainder) = body.as_chunks::<2>();
+      assert!(
+        remainder.is_empty(),
+        "{label}: unpaired regional indicator in {src:?}\n{out}"
+      );
+      for pair in pairs {
+        let flag: String = pair.iter().collect();
+        assert!(
+          matches!(flag.as_str(), "🇦🇺" | "🇫🇷" | "🇩🇪" | "🇯🇵"),
+          "{label}: mis-paired flag cluster {flag:?} in {src:?}\n{out}"
+        );
+      }
+      assert_aligned(src, mark, expected_flag, '^', label);
+    }
+  }
+}
+
+#[test]
+fn opening_inside_combining_cluster_keeps_its_marker_while_first_nonblank_compacts() {
+  let message = "combining onset";
+  let text = " \u{0301}x\ny";
+  let inputs = [Input::new(Source::new(text))];
+
+  for (name, terminal, margin_open) in [
+    ("rustc", Terminal::plain().like_rustc(), '/'),
+    ("codespan", Terminal::plain().like_codespan(), '╭'),
+  ] {
+    // Combined diagnostic with both openings on line 1:
+    // - primary `1..6` starts on `\u{0301}` inside cluster `" \u{0301}"` (col 1) -> keeps its
+    //   opening marker aligned with column 1 and does not compact.
+    // - secondary `3..6` starts on `'x'` (col 2, first non-blank) -> compacts into the margin.
+    let sec = [Label::new(Location::new(0, Span::new(3, 6)), "second")];
+    let combined = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(1, 6)),
+    )
+    .with_primary_label("first")
+    .with_labels(&sec);
+    let mut out = String::new();
+    terminal
+      .render(&combined, &inputs, &mut out)
+      .expect("writable");
+    let lines: Vec<&str> = out.lines().collect();
+    let idx = lines
+      .iter()
+      .position(|l| l.contains(" \u{0301}x"))
+      .unwrap_or_else(|| panic!("{name} combined: missing line 1:\n{out}"));
+    let line1 = lines[idx];
+    let prefix = &line1[..line1.find(" \u{0301}x").unwrap()];
+    assert_eq!(
+      prefix.chars().filter(|&c| c == margin_open).count(),
+      1,
+      "{name} combined: only `3..6` should compact into `{margin_open}` on line 1:\n{out}"
+    );
+    let open_row = lines[idx + 1];
+    let caret_byte = open_row
+      .find('^')
+      .unwrap_or_else(|| panic!("{name} combined: opening `1..6` lost its marker row:\n{out}"));
+    assert_eq!(
+      displayed_cells(&open_row[..caret_byte]),
+      cell_offset_of(line1, " \u{0301}"),
+      "{name} combined: opening `1..6` caret misaligned with column 1:\n{out}"
+    );
+    assert!(
+      lines[idx + 2].contains('y'),
+      "{name} combined: `3..6` should compact with no second opening marker row:\n{out}"
+    );
+
+    // Standalone `1..6`: does not compact; emits an opening marker aligned with `" \u{0301}"`.
+    let inside_only = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(1, 6)),
+    )
+    .with_primary_label("inside");
+    let mut inside_out = String::new();
+    terminal
+      .render(&inside_only, &inputs, &mut inside_out)
+      .expect("writable");
+    let inside_lines: Vec<&str> = inside_out.lines().collect();
+    let i_idx = inside_lines
+      .iter()
+      .position(|l| l.contains(" \u{0301}x"))
+      .unwrap_or_else(|| panic!("{name} standalone 1..6: missing line 1:\n{inside_out}"));
+    let i_prefix = &inside_lines[i_idx][..inside_lines[i_idx].find(" \u{0301}x").unwrap()];
+    assert!(
+      !i_prefix.contains(margin_open),
+      "{name} standalone 1..6: must not compact into `{margin_open}`:\n{inside_out}"
+    );
+    let i_caret = inside_lines[i_idx + 1]
+      .find('^')
+      .unwrap_or_else(|| panic!("{name} standalone 1..6: missing opening caret:\n{inside_out}"));
+    assert_eq!(
+      displayed_cells(&inside_lines[i_idx + 1][..i_caret]),
+      cell_offset_of(inside_lines[i_idx], " \u{0301}"),
+      "{name} standalone 1..6: opening caret misaligned:\n{inside_out}"
+    );
+
+    // Standalone `3..6`: starts at `'x'` (first non-blank), compacts into the margin with no
+    // opening marker row.
+    let nonblank_only = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(3, 6)),
+    )
+    .with_primary_label("nonblank");
+    let mut nb_out = String::new();
+    terminal
+      .render(&nonblank_only, &inputs, &mut nb_out)
+      .expect("writable");
+    let nb_lines: Vec<&str> = nb_out.lines().collect();
+    let nb_idx = nb_lines
+      .iter()
+      .position(|l| l.contains(" \u{0301}x"))
+      .unwrap_or_else(|| panic!("{name} standalone 3..6: missing line 1:\n{nb_out}"));
+    let nb_prefix = &nb_lines[nb_idx][..nb_lines[nb_idx].find(" \u{0301}x").unwrap()];
+    assert!(
+      nb_prefix.contains(margin_open),
+      "{name} standalone 3..6: expected compact `{margin_open}` in margin:\n{nb_out}"
+    );
+    assert!(
+      nb_lines[nb_idx + 1].contains('y'),
+      "{name} standalone 3..6: expected no opening marker row before line 2:\n{nb_out}"
+    );
+
+    // `"a\u{0301}bc\ndef\n"`: `0..8` begins at the cluster start and compacts into the margin,
+    // while `1..8` begins inside the cluster `"a\u{0301}"` and keeps its opening marker at col 1.
+    let accent_text = "a\u{0301}bc\ndef\n";
+    let accent_inputs = [Input::new(Source::new(accent_text))];
+
+    let whole_cluster = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(0, 8)),
+    )
+    .with_primary_label("whole");
+    let mut whole_out = String::new();
+    terminal
+      .render(&whole_cluster, &accent_inputs, &mut whole_out)
+      .expect("writable");
+    let whole_lines: Vec<&str> = whole_out.lines().collect();
+    let w_idx = whole_lines
+      .iter()
+      .position(|l| l.contains("a\u{0301}bc"))
+      .unwrap_or_else(|| panic!("{name} accent 0..8: missing line 1:\n{whole_out}"));
+    let w_prefix = &whole_lines[w_idx][..whole_lines[w_idx].find("a\u{0301}bc").unwrap()];
+    assert!(
+      w_prefix.contains(margin_open),
+      "{name} accent 0..8: expected compact `{margin_open}` in margin:\n{whole_out}"
+    );
+    assert!(
+      whole_lines[w_idx + 1].contains("def"),
+      "{name} accent 0..8: expected no opening marker row before line 2:\n{whole_out}"
+    );
+
+    let mid_cluster = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(1, 8)),
+    )
+    .with_primary_label("mid");
+    let mut mid_out = String::new();
+    terminal
+      .render(&mid_cluster, &accent_inputs, &mut mid_out)
+      .expect("writable");
+    let mid_lines: Vec<&str> = mid_out.lines().collect();
+    let m_idx = mid_lines
+      .iter()
+      .position(|l| l.contains("a\u{0301}bc"))
+      .unwrap_or_else(|| panic!("{name} accent 1..8: missing line 1:\n{mid_out}"));
+    let m_prefix = &mid_lines[m_idx][..mid_lines[m_idx].find("a\u{0301}bc").unwrap()];
+    assert!(
+      !m_prefix.contains(margin_open),
+      "{name} accent 1..8: intra-cluster start must not compact into `{margin_open}`:\n{mid_out}"
+    );
+    let m_caret = mid_lines[m_idx + 1]
+      .find('^')
+      .unwrap_or_else(|| panic!("{name} accent 1..8: missing opening caret:\n{mid_out}"));
+    assert_eq!(
+      displayed_cells(&mid_lines[m_idx + 1][..m_caret]),
+      cell_offset_of(mid_lines[m_idx], "a\u{0301}"),
+      "{name} accent 1..8: opening caret misaligned with column 1:\n{mid_out}"
+    );
+  }
+}

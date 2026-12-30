@@ -1850,8 +1850,11 @@ impl Plan {
         let covered = placement.opening_covered;
         let before = covered.start() - line_start;
         let seen = cells.first_cell_offset(before, measure.budget.bytes);
+        // A span that begins inside a cluster (`seen < before`) keeps its marker, because a margin
+        // opening states that the span starts from the first non-blank on the line.
         let at_first_nonblank = seen.is_some_and(|seen| {
-          u64::try_from(seen).is_ok_and(|bytes| bytes <= measure.budget.bytes)
+          seen >= before
+            && u64::try_from(seen).is_ok_and(|bytes| bytes <= measure.budget.bytes)
             && text[..seen]
               .chars()
               .all(|ch| ch.is_whitespace() || unicode_width::UnicodeWidthChar::width(ch) == Some(0))
