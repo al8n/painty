@@ -135,7 +135,7 @@ much colour as the output can carry. `ColorChoice` resolves the usual `NO_COLOR`
 it.
 
 ```rust
-# #[cfg(feature = "terminal")] {
+# #[cfg(all(feature = "terminal", feature = "std"))] {
 use painty::terminal::{CapturedEnvironment, ColorCapability, ColorChoice, Environment, Terminal};
 
 let captured = CapturedEnvironment::from_process();
@@ -320,15 +320,22 @@ review.
 Each implemented output has a feature of its own, and the default configuration selects none of
 them: the crate is `no_std` and dependency-free until a caller asks for something.
 
-| feature     | implies    | pulls in                                           | what it turns on                                                                 |
-| ----------- | ---------- | -------------------------------------------------- | -------------------------------------------------------------------------------- |
-| *(default)* | —          | —                                                  | layer 2: resolution, `no_std`, no dependencies                                    |
-| `std`       | —          | —                                                  | anything needing the standard library                                             |
-| `terminal`  | `std`      | `unicode-width`, `unicode-segmentation`, `anstyle` | the terminal renderer: cell arithmetic, colour detection, ANSI                    |
-| `html`      | —          | —                                                  | the HTML renderer: escaping and CSS classes, still `no_std` and allocation-free   |
-| `svg`       | `terminal` | —                                                  | `Terminal::render_svg`: the same render, as an SVG image of a terminal            |
-| `model`     | —          | —                                                  | reserved; unimplemented                                                           |
-| `tokora`    | —          | `tokora`                                           | `painty::tokora`: an adapter from `tokora::diagnostic::Diagnose`                  |
+| feature     | implies    | pulls in                                           | what it turns on                                                                                   |
+| ----------- | ---------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| *(default)* | —          | —                                                  | layer 2: resolution, `no_std`, no dependencies                                                     |
+| `alloc`     | —          | —                                                  | heap support without `std`: owned `LineIndexBuf`                                                   |
+| `std`       | —          | —                                                  | `std::io::Write` adapters, process colour detection (`CapturedEnvironment`), and `LineIndexBuf`    |
+| `terminal`  | `alloc`    | `unicode-width`, `unicode-segmentation`, `anstyle` | the terminal renderer: cell arithmetic, `Scratch`, colour detection, ANSI (`no_std` with `alloc`)  |
+| `html`      | —          | —                                                  | the HTML renderer: escaping and CSS classes, still `no_std` and allocation-free                    |
+| `svg`       | `terminal` | —                                                  | `Terminal::render_svg`: the same render, as an SVG image of a terminal (`no_std` with `alloc`)     |
+| `model`     | —          | —                                                  | reserved; unimplemented                                                                            |
+| `tokora`    | —          | `tokora`                                           | `painty::tokora`: an adapter from `tokora::diagnostic::Diagnose`                                   |
+
+`std` and `alloc` are independent tiers: `std` does not imply `alloc`, and `terminal` requires only
+`alloc` so both `terminal` and `svg` build on bare-metal `no_std` targets. Process environment
+detection (`CapturedEnvironment` and `Environment::from_process`) and `std::io::Write` adapters
+(`render_io`, `render_io_with`, `render_svg_io`, `render_svg_io_with`, `Html::render_io`) activate
+when `std` is enabled.
 
 `terminal` takes `unicode-width` for display width and `unicode-segmentation` for UAX #29 grapheme
 clusters, because owning a Unicode table means owning a class of alignment bug for no gain. Both are
