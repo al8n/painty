@@ -797,6 +797,14 @@ impl<'a> Source<'a> {
 /// stop of a whole block is visited in one ascending order, and `html` is allocation-free — it has
 /// no heap, so it opens and closes each span in turn and pays a restart wherever a later-starting
 /// span ends before an earlier one. Totality is what makes that a cost rather than a defect.
+#[cfg(feature = "terminal")]
+#[derive(Debug, Clone, Copy)]
+struct IndexedCursor {
+  slot: usize,
+  offset: usize,
+  column: u64,
+}
+
 #[cfg(any(feature = "terminal", feature = "html"))]
 pub(crate) struct Walk<'a> {
   source: Source<'a>,
@@ -804,6 +812,10 @@ pub(crate) struct Walk<'a> {
   /// The line `cursor` stands on, once something has needed it. Finding where a line ENDS is
   /// linear in the line whatever the span, so it is found once per line rather than once per span.
   line: Option<Line<'a>>,
+  /// Last resolved `(slot, offset, column)` when `source` carries a [`LineIndex`], so ascending
+  /// spans on one indexed line count characters incrementally instead of rescanning from column 1.
+  #[cfg(feature = "terminal")]
+  indexed: Option<IndexedCursor>,
 }
 
 #[cfg(any(feature = "terminal", feature = "html"))]
@@ -815,6 +827,8 @@ impl<'a> Walk<'a> {
       source,
       cursor: Cursor::START,
       line: None,
+      #[cfg(feature = "terminal")]
+      indexed: None,
     }
   }
 
@@ -891,10 +905,32 @@ impl<'a> Walk<'a> {
   pub(crate) fn open(&mut self, span: Span) -> Opening<'a> {
     let clamped = self.source.clamped(span);
     let (at, line) = if let Some(index) = self.source.index {
-      let (at, slot) = self
-        .source
-        .indexed_position_and_slot(index, clamped.start());
-      (at, self.source.line_at_slot(index, slot))
+      let offset = clamped.start();
+      let slot = self.source.slot_for(index, offset);
+      let line_number = u64::try_from(slot).expect("line slot fits in u64") + 1;
+      let bytes = self.source.text.as_bytes();
+      let column = match self.indexed {
+        Some(prev) if prev.slot == slot && offset >= prev.offset => {
+          prev.column + count_chars(&bytes[prev.offset..offset])
+        }
+        _ => {
+          let line_start = self.source.indexed_start(index.starts()[slot]);
+          1 + count_chars(&bytes[line_start..offset])
+        }
+      };
+      self.indexed = Some(IndexedCursor {
+        slot,
+        offset,
+        column,
+      });
+      (
+        Position {
+          offset,
+          line: line_number,
+          column,
+        },
+        self.source.line_at_slot(index, slot),
+      )
     } else {
       if clamped.start() < self.cursor.offset {
         self.cursor = Cursor::START;

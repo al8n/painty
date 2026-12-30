@@ -14,7 +14,7 @@ use super::{
   paint::{Ansi, Painter, Surface},
   present::{Drawn, Frame, Onset, Part, Presentation, Standing},
   rustc::Rustc,
-  width::{Budget, Mark},
+  width::{Budget, Focus, Mark},
 };
 use crate::{
   Diagnostic, Input, Line, Palette, RegionLine, Role, Span, Theme, elide,
@@ -473,6 +473,9 @@ impl<P: Palette> Terminal<P> {
   }
 
   /// Returns the display columns the marker row occupies for one drawn line.
+  ///
+  /// Answers for a mark that is alone on its line; when another mark on the same line shifts the
+  /// row's window during [`render`](Self::render), the rendered column can differ.
   ///
   /// # Why this is public
   ///
@@ -1414,8 +1417,9 @@ impl<'a> Plan<'a> {
         },
       ));
       if let Some(closing) = placement.closing {
-        self.marks.push(Mark::new(
+        self.marks.push(Mark::with_focus(
           closing.covered(),
+          Focus::End,
           Phrase {
             text: placement.text,
             primary: placement.primary,

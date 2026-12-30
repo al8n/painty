@@ -717,3 +717,196 @@ fn context_lines_work_across_styles_html_svg_and_boundaries() {
   assert!(ctx_src.ends_with('…'));
   assert!(displayed_cells(ctx_src) <= 50);
 }
+
+#[test]
+fn closing_line_of_250_columns_and_short_closing_example_show_the_closing_end() {
+  // Exact minimal case: `"x\nabcdefghij"` with `0..11` at width 5 covers `"abcdefghi"` (0..9 on
+  // line 2). The closing end is `'i'`, so the window shows `…ghij` (no trailing `…`) and points
+  // at `'i'`.
+  let short_text = "x\nabcdefghij";
+  let short_diag = Diagnostic::new(
+    "t",
+    Severity::Error,
+    &"spans two lines",
+    Location::new(0, Span::new(0, 11)),
+  )
+  .with_primary_label("ends here");
+  let mut short_out = String::new();
+  Terminal::plain()
+    .with_width(5)
+    .render(
+      &short_diag,
+      &[Input::new(Source::new(short_text))],
+      &mut short_out,
+    )
+    .expect("writable");
+  let short_lines: Vec<&str> = short_out.lines().collect();
+  let line2_idx = short_lines
+    .iter()
+    .position(|l| l.starts_with("2 | "))
+    .unwrap_or_else(|| panic!("no line 2 in:\n{short_out}"));
+  let line2_src = short_lines[line2_idx]
+    .strip_prefix("2 | | ")
+    .unwrap_or_else(|| panic!("unexpected line 2 format: {:?}", short_lines[line2_idx]));
+  assert_eq!(line2_src, "…ghij", "full render:\n{short_out}");
+  let close_row = short_lines[line2_idx + 1];
+  let caret_byte = close_row
+    .find('^')
+    .unwrap_or_else(|| panic!("no closing `^` in {close_row:?}\n{short_out}"));
+  let i_byte = short_lines[line2_idx]
+    .find('i')
+    .expect("`i` visible on line 2");
+  assert_eq!(
+    displayed_cells(&close_row[..caret_byte]),
+    displayed_cells(&short_lines[line2_idx][..i_byte]),
+    "closing `^` does not point at `i`:\n{short_out}"
+  );
+
+  // 3-line `{ ... }` span whose closing line is 250 columns wide with the closing `}` near column
+  // 220 (well past widths 140, 60, and 5).
+  let closing_line = format!("{}END}}{}", "p".repeat(216), "t".repeat(30));
+  assert_eq!(closing_line.len(), 250);
+  let text = format!("{{\n  middle\n{closing_line}\n");
+  let close_brace = text.find('}').expect("closing brace");
+  let line3_start = text.find("ppp").expect("line 3 start");
+  let multi = Span::new(0, close_brace + 1);
+  let start_mark = Span::new(line3_start, line3_start + 5);
+  let message = "long closing line";
+  let inputs = [Input::new(Source::new(&text))];
+
+  for width in [140u64, 60, 5] {
+    let diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, multi))
+      .with_primary_label("closes here");
+    for (name, terminal) in [
+      ("rustc", Terminal::plain().like_rustc()),
+      ("miette", Terminal::plain().like_miette()),
+      ("ariadne", Terminal::plain().like_ariadne()),
+      ("codespan", Terminal::plain().like_codespan()),
+    ] {
+      let mut out = String::new();
+      terminal
+        .with_width(width)
+        .render(&diag, &inputs, &mut out)
+        .expect("writable");
+      let lines: Vec<&str> = out.lines().collect();
+      let src_idx = lines
+        .iter()
+        .position(|l| l.contains("END}") || (width == 5 && l.contains('}')))
+        .unwrap_or_else(|| panic!("{name} width={width}: closing `}}` not visible:\n{out}"));
+      let src_row = lines[src_idx];
+      let brace_col = cell_offset_of(src_row, "}");
+      assert!(
+        src_row.contains('…'),
+        "{name} width={width}: expected elision on 250-col line:\n{out}"
+      );
+      if name == "rustc" {
+        let content = src_row
+          .strip_prefix("3 | | ")
+          .unwrap_or_else(|| panic!("unexpected rustc row {src_row:?}\n{out}"));
+        assert!(
+          displayed_cells(content) <= width,
+          "rustc width={width}: drew {} cells > {width}: {content:?}",
+          displayed_cells(content)
+        );
+        let mark_row = lines[src_idx + 1];
+        let caret_byte = mark_row
+          .find('^')
+          .unwrap_or_else(|| panic!("rustc width={width}: missing closing `^`:\n{out}"));
+        assert_eq!(
+          displayed_cells(&mark_row[..caret_byte]),
+          brace_col,
+          "rustc width={width}: closing `^` misaligned with `}}`:\n{out}"
+        );
+      } else if name == "codespan" {
+        let mark_row = lines[src_idx + 1];
+        let caret_byte = mark_row
+          .find('^')
+          .unwrap_or_else(|| panic!("codespan width={width}: missing closing `^`:\n{out}"));
+        assert_eq!(
+          displayed_cells(&mark_row[..caret_byte]),
+          brace_col,
+          "codespan width={width}: closing `^` misaligned with `}}`:\n{out}"
+        );
+      } else {
+        // `miette` and `ariadne` mark multi-line closings in the margin and still show `}` on the
+        // closing row (already verified above).
+        assert!(
+          out.contains("closes here"),
+          "{name} width={width}: missing closing label:\n{out}"
+        );
+      }
+    }
+
+    // Same 250-column closing line with a second mark at the line's beginning:
+    // (a) closing primary + secondary at line start -> closing `}` visible, secondary at leading `…`.
+    let sec_start = [Label::new(Location::new(0, start_mark), "starts line")];
+    let diag_close_primary =
+      Diagnostic::new("t", Severity::Error, &message, Location::new(0, multi))
+        .with_primary_label("closes here")
+        .with_labels(&sec_start);
+    for (name, terminal) in [
+      ("rustc", Terminal::plain().like_rustc()),
+      ("miette", Terminal::plain().like_miette()),
+      ("ariadne", Terminal::plain().like_ariadne()),
+      ("codespan", Terminal::plain().like_codespan()),
+    ] {
+      let mut out = String::new();
+      terminal
+        .with_width(width)
+        .render(&diag_close_primary, &inputs, &mut out)
+        .expect("writable");
+      assert!(
+        out.contains('}'),
+        "{name} width={width} (closing primary + start secondary): missing `}}`:\n{out}"
+      );
+      if name == "rustc" {
+        let lines: Vec<&str> = out.lines().collect();
+        let src_idx = lines
+          .iter()
+          .position(|l| l.starts_with("3 | | "))
+          .unwrap_or_else(|| panic!("no rustc line 3:\n{out}"));
+        let content = &lines[src_idx]["3 | | ".len()..];
+        assert!(
+          content.starts_with('…'),
+          "expected leading `…`: {content:?}"
+        );
+        assert!(displayed_cells(content) <= width);
+        let brace_col = cell_offset_of(lines[src_idx], "}");
+        let primary_row = lines[src_idx + 1];
+        let caret_byte = primary_row.find('^').expect("closing `^`");
+        assert_eq!(displayed_cells(&primary_row[..caret_byte]), brace_col);
+        let sec_row = lines[src_idx + 2];
+        let dash_byte = sec_row.find('-').expect("secondary `-`");
+        let ellipsis_col = cell_offset_of(lines[src_idx], "…");
+        assert_eq!(
+          displayed_cells(&sec_row[..dash_byte]),
+          ellipsis_col,
+          "secondary at line start should mark leading `…`:\n{out}"
+        );
+      }
+    }
+
+    // (b) primary at line start + closing secondary -> line start fits, closing points at trailing `…`.
+    let sec_close = [Label::new(Location::new(0, multi), "closes here")];
+    let diag_start_primary =
+      Diagnostic::new("t", Severity::Error, &message, Location::new(0, start_mark))
+        .with_primary_label("starts line")
+        .with_labels(&sec_close);
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(width)
+      .render(&diag_start_primary, &inputs, &mut out)
+      .expect("writable");
+    let lines: Vec<&str> = out.lines().collect();
+    let src_idx = lines
+      .iter()
+      .position(|l| l.starts_with("3 | | "))
+      .unwrap_or_else(|| panic!("no rustc line 3:\n{out}"));
+    let content = &lines[src_idx]["3 | | ".len()..];
+    assert!(
+      !content.starts_with('…') && content.ends_with('…'),
+      "width={width} (start primary + closing secondary): expected left-anchored row with trailing `…`, got {content:?}\n{out}"
+    );
+    assert!(displayed_cells(content) <= width);
+  }
+}
