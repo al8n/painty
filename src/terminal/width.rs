@@ -221,6 +221,25 @@ impl<'a> LineCells<'a> {
     columns.end - columns.start
   }
 
+  // Return the first cluster at or after `from` that occupies at least one display cell, scanning
+  // within `budget_bytes`, or `None` when no cluster with a cell exists within the budget.
+  pub(crate) fn first_cell_offset(&self, from: usize, budget_bytes: u64) -> Option<usize> {
+    let text = self.line.text();
+    let start = from.min(text.len());
+    let cap = usize::try_from(budget_bytes).unwrap_or(usize::MAX);
+    let mut end = start.saturating_add(cap).min(text.len());
+    while end > start && !text.is_char_boundary(end) {
+      end -= 1;
+    }
+    let slice = &text[start..end];
+    for unit in Units::from_column(slice, self.tab_width, 1) {
+      if unit.cells > 0 {
+        return Some(start + unit.start);
+      }
+    }
+    None
+  }
+
   /// Writes the line as a terminal is to draw it: tabs expanded to spaces, control characters
   /// replaced by a visible stand-in.
   ///
@@ -456,7 +475,8 @@ impl<'a> LineCells<'a> {
     let safe = &text[safe_lo..safe_hi];
 
     // Snap the anchor mark's focus range to whole grapheme-cluster boundaries in `safe`.
-    let (mut f_start, mut f_end) = focus_range_in(safe, safe_lo, safe_hi, &marks[0]);
+    let (mut f_start, mut f_end) =
+      focus_range_in(safe, safe_lo, safe_hi, &marks[0], self.tab_width);
 
     // Frame additional marks on the same line when their focus fits together with the anchor
     // inside the available window width; marks too far away stay outside and point at `…`.
@@ -469,11 +489,11 @@ impl<'a> LineCells<'a> {
       if outside {
         continue;
       }
-      let (m_start, m_end) = focus_range_in(safe, safe_lo, safe_hi, mark);
+      let (m_start, m_end) = focus_range_in(safe, safe_lo, safe_hi, mark, self.tab_width);
       let cand_s = f_start.min(m_start);
       let cand_e = f_end.max(m_end);
-      let need_left = cand_s > 0 || left_byte_cut;
-      let need_right = cand_e < safe.len() || right_byte_cut;
+      let need_left = left_byte_cut || has_cells(&safe[..cand_s], self.tab_width);
+      let need_right = right_byte_cut || has_cells(&safe[cand_e..], self.tab_width);
       let reserved = u64::from(need_left) + u64::from(need_right);
       let start_col = if need_left { 2 } else { 1 };
       if let Some(avail) = width.checked_sub(reserved)
@@ -484,7 +504,7 @@ impl<'a> LineCells<'a> {
       }
     }
 
-    let (rel_start, rel_end) =
+    let (rel_start, mut rel_end) =
       if !left_byte_cut && fits_within(&safe[..f_end], self.tab_width, 1, width - 1).is_some() {
         // Start of line fits with the focus and trailing `…`: do not left-elide.
         (0, extend_right(safe, 0, self.tab_width, 1, width - 1))
@@ -508,7 +528,7 @@ impl<'a> LineCells<'a> {
           (start, end)
         } else {
           // Focus is wider than the usable window: show from near the focus start to trailing `…`.
-          let mut start = if !left_byte_cut && f_start == 0 {
+          let mut start = if !left_byte_cut && !has_cells(&safe[..f_start], self.tab_width) {
             0
           } else {
             let left_ctx = if usable >= 16 { (usable / 8).min(8) } else { 0 };
@@ -524,13 +544,13 @@ impl<'a> LineCells<'a> {
               f_start
             }
           };
-          let left_elided = left_byte_cut || start > 0;
+          let left_elided = left_byte_cut || has_cells(&safe[..start], self.tab_width);
           let start_col = if left_elided { 2 } else { 1 };
           let limit = width - u64::from(left_elided) - 1;
           let mut end = extend_right(safe, start, self.tab_width, start_col, limit);
           if end <= f_start && start < f_start {
             start = f_start;
-            let left_elided = left_byte_cut || start > 0;
+            let left_elided = left_byte_cut || has_cells(&safe[..start], self.tab_width);
             let start_col = if left_elided { 2 } else { 1 };
             let limit = width - u64::from(left_elided) - 1;
             end = extend_right(safe, start, self.tab_width, start_col, limit);
@@ -539,10 +559,18 @@ impl<'a> LineCells<'a> {
         }
       };
 
+    // An edge is cut only where something with a cell is left out (or the byte budget cut the
+    // line): draw trailing zero-width clusters with the row and skip leading ones without `…`.
+    let left_elided = left_byte_cut || has_cells(&safe[..rel_start], self.tab_width);
+    let right_elided = if !right_byte_cut && !has_cells(&safe[rel_end..], self.tab_width) {
+      rel_end = safe.len();
+      false
+    } else {
+      right_byte_cut || rel_end < safe.len()
+    };
+
     let drawn_start = safe_lo + rel_start;
     let drawn_end = safe_lo + rel_end;
-    let left_elided = drawn_start > 0;
-    let right_elided = drawn_end < text.len();
     Row {
       drawn_start,
       drawn_end,
@@ -566,8 +594,13 @@ impl<'a> LineCells<'a> {
         if touches && abs_end > start {
           mark.first.get_or_insert(unit.column);
           mark.last = Some(unit.column + unit.cells);
+          if unit.cells > 0 {
+            mark.in_window = true;
+          }
         }
-        if mark.anchor.is_none() && start >= row.drawn_start && start < abs_end {
+        // If the mark starts before a leading zero-width cluster that was skipped without `…`,
+        // its visible anchor is column 1 (`row.start_column`).
+        if mark.anchor.is_none() && start < abs_end {
           mark.anchor = Some(unit.column);
         }
       }
@@ -579,7 +612,13 @@ impl<'a> LineCells<'a> {
       let starts_after = row.right_elided
         && (mark.within.start > row.drawn_end
           || (mark.within.start == row.drawn_end && mark.first.is_none()));
-      mark.in_window = !starts_before && !starts_after;
+      // A mark covering at least one drawn cluster with a cell is visible in the window;
+      // otherwise (empty or all-zero-width mark) fall back to whether its start offset sits inside.
+      if starts_before || starts_after {
+        mark.in_window = false;
+      } else if !mark.in_window {
+        mark.in_window = mark.within.end <= row.drawn_end || !row.right_elided;
+      }
 
       if starts_before {
         mark.first = Some(1);
@@ -595,7 +634,13 @@ impl<'a> LineCells<'a> {
       mark.columns = match (mark.first, mark.last) {
         (Some(from), Some(to)) => from..to,
         _ => {
-          let at = mark.anchor.unwrap_or(if starts_before { 1 } else { stop });
+          let at = mark.anchor.unwrap_or(if starts_before {
+            1
+          } else if !row.left_elided && mark.within.start < row.drawn_start {
+            row.start_column
+          } else {
+            stop
+          });
           at..at
         }
       };
@@ -1090,7 +1135,17 @@ fn prev_cluster(safe: &str, pos: usize) -> Option<usize> {
     .flatten()
 }
 
-fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>) -> (usize, usize) {
+fn has_cells(slice: &str, tab_width: u64) -> bool {
+  fits_within(slice, tab_width, 1, 0).is_none()
+}
+
+fn focus_range_in<T>(
+  safe: &str,
+  safe_lo: usize,
+  safe_hi: usize,
+  mark: &Mark<T>,
+  tab_width: u64,
+) -> (usize, usize) {
   let lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
   let hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
   match mark.focus {
@@ -1105,6 +1160,16 @@ fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>)
     }
     Focus::First => {
       let start = cluster_start_at(safe, lo);
+      let end_limit = if hi == lo {
+        next_cluster(safe, start).unwrap_or(start)
+      } else {
+        cluster_end_at(safe, hi)
+      };
+      for unit in Units::from_column(&safe[start..end_limit], tab_width, 1) {
+        if unit.cells > 0 {
+          return (start + unit.start, start + unit.end);
+        }
+      }
       let end = next_cluster(safe, start).unwrap_or(start);
       (start, end)
     }
@@ -1114,9 +1179,21 @@ fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>)
         let end = next_cluster(safe, start).unwrap_or(start);
         (start, end)
       } else {
-        let end = cluster_end_at(safe, hi);
-        let start = prev_cluster(safe, end).unwrap_or(end);
-        (start, end)
+        let start_limit = cluster_start_at(safe, lo);
+        let end_limit = cluster_end_at(safe, hi);
+        let mut cursor = GraphemeCursor::new(end_limit, safe.len(), true);
+        let mut end = end_limit;
+        while end > start_limit
+          && let Ok(Some(prev)) = cursor.prev_boundary(safe, 0)
+        {
+          let cluster = &safe[prev..end];
+          if cluster == "\t" || width_of(cluster) > 0 {
+            return (prev, end);
+          }
+          end = prev;
+        }
+        let start = prev_cluster(safe, end_limit).unwrap_or(end_limit);
+        (start, end_limit)
       }
     }
   }

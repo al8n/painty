@@ -993,3 +993,272 @@ fn adjacent_opening_and_closing_marks_on_one_line_stay_visible_together() {
     );
   }
 }
+
+#[test]
+fn zero_width_clusters_do_not_hide_marks_or_cost_an_ellipsis() {
+  let message = "zero-width edge";
+
+  // 1. `"abcdefg\u{200b}"`, width 5, primary `3..4` (`d`), secondary `6..7` (`g`):
+  //    trailing `\u{200b}` takes 0 cells, so it must not cost a trailing `…` — draws `…defg\u{200b}`
+  //    and aligns `^` under `d` and `-` under `g`.
+  {
+    let text = "abcdefg\u{200b}";
+    let sec = [Label::new(Location::new(0, Span::new(6, 7)), "g")];
+    let diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(3, 4)),
+    )
+    .with_primary_label("d")
+    .with_labels(&sec);
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(5)
+      .render(&diag, &[Input::new(Source::new(text))], &mut out)
+      .expect("writable");
+    let lines: Vec<&str> = out.lines().collect();
+    let idx = lines
+      .iter()
+      .position(|l| l.starts_with("1 | "))
+      .expect("line 1");
+    let src = &lines[idx]["1 | ".len()..];
+    assert_eq!(src, "…defg\u{200b}", "full render:\n{out}");
+    let p_mark = lines[idx + 1].strip_prefix("  | ").expect("primary row");
+    let s_mark = lines[idx + 2].strip_prefix("  | ").expect("secondary row");
+    assert_aligned(src, p_mark, "d", '^', "zw trailing primary d");
+    assert_aligned(src, s_mark, "g", '-', "zw trailing secondary g");
+  }
+
+  // 2. `"   \u{200b}XY\nx"`, width 4, span `3..10`:
+  //    opening starts on `\u{200b}` before `X`, so focus is `X`, row draws `… \u{200b}XY`, and
+  //    both rustc and codespan draw the opening caret (do not suppress into `/`).
+  {
+    let text = "   \u{200b}XY\nx";
+    let diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(3, 10)),
+    )
+    .with_primary_label("span");
+    let inputs = [Input::new(Source::new(text))];
+    for (name, terminal) in [
+      ("rustc", Terminal::plain().like_rustc()),
+      ("codespan", Terminal::plain().like_codespan()),
+    ] {
+      let mut out = String::new();
+      terminal
+        .with_width(4)
+        .render(&diag, &inputs, &mut out)
+        .expect("writable");
+      let lines: Vec<&str> = out.lines().collect();
+      let idx = lines
+        .iter()
+        .position(|l| l.contains("… \u{200b}XY"))
+        .unwrap_or_else(|| panic!("{name}: expected row containing `… \\u{{200b}}XY`:\n{out}"));
+      let open_row = lines[idx + 1];
+      let caret_byte = open_row
+        .find('^')
+        .unwrap_or_else(|| panic!("{name}: opening caret was suppressed:\n{out}"));
+      let x_col = cell_offset_of(lines[idx], "X");
+      assert_eq!(
+        displayed_cells(&open_row[..caret_byte]),
+        x_col,
+        "{name}: opening caret not aligned with `X`:\n{out}"
+      );
+    }
+  }
+
+  // 3. `"x\nabcd\u{200b}efg"`, width 4, span `0..9`:
+  //    closing covers `abcd\u{200b}`, last cluster with a cell is `d`, so row draws `…d\u{200b}e…`
+  //    and both rustc and codespan close on `d` (not on leading `…`).
+  {
+    let text = "x\nabcd\u{200b}efg";
+    let diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(0, 9)),
+    )
+    .with_primary_label("closes");
+    let inputs = [Input::new(Source::new(text))];
+    for (name, terminal) in [
+      ("rustc", Terminal::plain().like_rustc()),
+      ("codespan", Terminal::plain().like_codespan()),
+    ] {
+      let mut out = String::new();
+      terminal
+        .with_width(4)
+        .render(&diag, &inputs, &mut out)
+        .expect("writable");
+      let lines: Vec<&str> = out.lines().collect();
+      let idx = lines
+        .iter()
+        .position(|l| l.contains("…d\u{200b}e…"))
+        .unwrap_or_else(|| panic!("{name}: expected row containing `…d\\u{{200b}}e…`:\n{out}"));
+      let close_row = lines[idx + 1];
+      let caret_byte = close_row
+        .find('^')
+        .unwrap_or_else(|| panic!("{name}: missing closing caret:\n{out}"));
+      let d_col = cell_offset_of(lines[idx], "d");
+      assert_eq!(
+        displayed_cells(&close_row[..caret_byte]),
+        d_col,
+        "{name}: closing caret not aligned with `d`:\n{out}"
+      );
+    }
+  }
+
+  // 4. Same three shapes at default width 140 on lines longer than 140 cells.
+  {
+    // (a) trailing `\u{200b}` on 200-cell line, primary 138 chars from end, secondary at last char.
+    let text = format!("{}D{}G\u{200b}", "a".repeat(61), "b".repeat(137));
+    let d_off = text.find('D').unwrap();
+    let g_off = text.find('G').unwrap();
+    let sec = [Label::new(
+      Location::new(0, Span::new(g_off, g_off + 1)),
+      "g",
+    )];
+    let diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(d_off, d_off + 1)),
+    )
+    .with_primary_label("d")
+    .with_labels(&sec);
+    let mut out = String::new();
+    Terminal::plain()
+      .render(&diag, &[Input::new(Source::new(&text))], &mut out)
+      .expect("writable");
+    let lines: Vec<&str> = out.lines().collect();
+    let idx = lines
+      .iter()
+      .position(|l| l.starts_with("1 | "))
+      .expect("line 1");
+    let src = &lines[idx]["1 | ".len()..];
+    assert!(
+      src.starts_with('…') && src.ends_with("G\u{200b}"),
+      "{src:?}"
+    );
+    assert!(
+      !src.ends_with('…'),
+      "trailing zw should not add `…`: {src:?}"
+    );
+    assert_eq!(displayed_cells(src), 140);
+    assert_aligned(
+      src,
+      lines[idx + 1].strip_prefix("  | ").unwrap(),
+      "D",
+      '^',
+      "140 D",
+    );
+    assert_aligned(
+      src,
+      lines[idx + 2].strip_prefix("  | ").unwrap(),
+      "G",
+      '-',
+      "140 G",
+    );
+
+    // (b) opening on `\u{200b}` after 145 spaces on a long line, followed by `XY`: must draw opening
+    // caret under `X` and not compact into `/`.
+    let open_text = format!("{}\u{200b}XY\nx", " ".repeat(145));
+    let open_diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(145, open_text.len())),
+    )
+    .with_primary_label("opens");
+    let mut open_out = String::new();
+    Terminal::plain()
+      .render(
+        &open_diag,
+        &[Input::new(Source::new(&open_text))],
+        &mut open_out,
+      )
+      .expect("writable");
+    let open_lines: Vec<&str> = open_out.lines().collect();
+    let oidx = open_lines
+      .iter()
+      .position(|l| l.contains("XY"))
+      .expect("line 1 with XY");
+    let o_caret = open_lines[oidx + 1]
+      .find('^')
+      .unwrap_or_else(|| panic!("width 140 opening caret suppressed:\n{open_out}"));
+    assert_eq!(
+      displayed_cells(&open_lines[oidx + 1][..o_caret]),
+      cell_offset_of(open_lines[oidx], "X"),
+      "width 140 opening caret misaligned:\n{open_out}"
+    );
+
+    // (c) closing on `D\u{200b}` past col 140 on a 250-cell line: closes on `D`, not `…`.
+    let close_text = format!("x\n{}D\u{200b}{}", "p".repeat(180), "q".repeat(69));
+    let d_pos = close_text.find('D').unwrap();
+    let close_diag = Diagnostic::new(
+      "t",
+      Severity::Error,
+      &message,
+      Location::new(0, Span::new(0, d_pos + 1 + "\u{200b}".len())),
+    )
+    .with_primary_label("closes");
+    let mut close_out = String::new();
+    Terminal::plain()
+      .render(
+        &close_diag,
+        &[Input::new(Source::new(&close_text))],
+        &mut close_out,
+      )
+      .expect("writable");
+    let close_lines: Vec<&str> = close_out.lines().collect();
+    let cidx = close_lines
+      .iter()
+      .position(|l| l.contains("D\u{200b}"))
+      .expect("line 2 with D");
+    let c_caret = close_lines[cidx + 1]
+      .find('^')
+      .unwrap_or_else(|| panic!("width 140 closing caret missing:\n{close_out}"));
+    assert_eq!(
+      displayed_cells(&close_lines[cidx + 1][..c_caret]),
+      cell_offset_of(close_lines[cidx], "D"),
+      "width 140 closing caret misaligned:\n{close_out}"
+    );
+  }
+
+  // 5. A mark on a `\u{200b}` alone (short line, leading on windowed line, and middle of long
+  //    windowed line) still gets its caret.
+  for (label, text, span, width) in [
+    ("short line", "\u{200b}abc", Span::new(0, 3), 140u64),
+    (
+      "leading zw windowed",
+      "\u{200b}abcdefghij",
+      Span::new(0, 3),
+      5u64,
+    ),
+    (
+      "mid long line zw",
+      &format!("{}\u{200b}{}", "a".repeat(200), "b".repeat(200)),
+      Span::new(200, 203),
+      20u64,
+    ),
+  ] {
+    let diag = Diagnostic::new("t", Severity::Error, &message, Location::new(0, span))
+      .with_primary_label("zw");
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(width)
+      .render(&diag, &[Input::new(Source::new(text))], &mut out)
+      .expect("writable");
+    let (src, mark) = rustc_source_and_caret(&out);
+    assert!(
+      displayed_cells(src) <= width,
+      "{label}: width exceeded {width}: {src:?}"
+    );
+    assert!(
+      mark.contains('^'),
+      "{label}: mark on lone U+200B lost its caret:\n{out}"
+    );
+  }
+}

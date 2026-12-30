@@ -578,6 +578,7 @@ fn indexed_rendering_is_identical_over_specimens_and_generated_texts() {
     "日本",
     "\u{1f3a8}",
     "e\u{301}",
+    "\u{200b}",
   ];
   let mut rng = Rng(0x5EED_CAFE_BEEF_0042);
   let message = "generated diagnostic";
