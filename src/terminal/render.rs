@@ -298,24 +298,16 @@ const _: fn() = || {
   carries::<Scratch>();
 };
 
-#[derive(Debug, Clone, Copy)]
-enum RenderTarget {
-  Ansi,
-  #[cfg(feature = "svg")]
-  Svg,
-}
-
-/// A [`fmt::Display`] wrapper returned by [`Terminal::display`] (and `Terminal::display_svg` with
-/// the `svg` feature).
+/// A [`fmt::Display`] wrapper returned by [`Terminal::display`].
 ///
-/// Streams the render directly into whatever formatter writes it, without buffering an
-/// intermediate string.
+/// Streams the render directly into the formatter without buffering an intermediate string; if the
+/// allocator refuses memory while building the plan, falls back to the headline and help followed
+/// by `(source not shown: out of memory)` rather than failing [`fmt::Display::fmt`].
 #[derive(Debug)]
 pub struct Rendered<'a, P> {
   terminal: &'a Terminal<P>,
   diagnostic: &'a Diagnostic<'a>,
   inputs: &'a [Input<'a>],
-  target: RenderTarget,
 }
 
 impl<P> Clone for Rendered<'_, P> {
@@ -329,10 +321,27 @@ impl<P> Copy for Rendered<'_, P> {}
 
 impl<P: Palette> fmt::Display for Rendered<'_, P> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self.target {
-      RenderTarget::Ansi => self.terminal.render(self.diagnostic, self.inputs, f),
-      #[cfg(feature = "svg")]
-      RenderTarget::Svg => self.terminal.render_svg(self.diagnostic, self.inputs, f),
+    let mut scratch = Scratch::new();
+    match self
+      .terminal
+      .render_with_error(&mut scratch, self.diagnostic, self.inputs, f)
+    {
+      Ok(()) => Ok(()),
+      Err(RenderError::OutOfMemory) => {
+        scratch.clear();
+        let mut surface = Ansi::new(f);
+        let measure = self.terminal.measure();
+        self.terminal.emit(
+          &mut scratch.plan,
+          self.diagnostic,
+          self.inputs,
+          measure,
+          &mut surface,
+          self.terminal.capability,
+        )?;
+        f.write_str("(source not shown: out of memory)\n")
+      }
+      Err(err) => Err(err.into_fmt()),
     }
   }
 }
@@ -1007,7 +1016,9 @@ impl<P: Palette> Terminal<P> {
 
   /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
   ///
-  /// Formatting the returned value calls [`render`](Self::render) directly into the formatter.
+  /// Matches [`render`](Self::render) when allocation succeeds, and if the allocator refuses
+  /// memory while building the plan, falls back to the headline and help followed by
+  /// `(source not shown: out of memory)` so `to_string()` and `format!` do not panic.
   #[inline]
   #[must_use]
   pub const fn display<'a>(
@@ -1019,28 +1030,6 @@ impl<P: Palette> Terminal<P> {
       terminal: self,
       diagnostic,
       inputs,
-      target: RenderTarget::Ansi,
-    }
-  }
-
-  /// Returns a [`fmt::Display`] adapter that streams this SVG render when formatted.
-  ///
-  /// Formatting the returned value calls [`render_svg`](Self::render_svg) directly into the
-  /// formatter.
-  #[cfg(feature = "svg")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "svg")))]
-  #[inline]
-  #[must_use]
-  pub const fn display_svg<'a>(
-    &'a self,
-    diagnostic: &'a Diagnostic<'a>,
-    inputs: &'a [Input<'a>],
-  ) -> Rendered<'a, P> {
-    Rendered {
-      terminal: self,
-      diagnostic,
-      inputs,
-      target: RenderTarget::Svg,
     }
   }
 

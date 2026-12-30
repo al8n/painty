@@ -68,6 +68,7 @@ struct Counting;
 
 thread_local! {
   static ALLOCATED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  static ALLOC_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
   /// Refuse any single allocation strictly larger than this, on this thread only.
   ///
   /// `usize::MAX` is off, which is why it is a ceiling rather than a flag: the two tests that use
@@ -84,10 +85,18 @@ thread_local! {
   /// Thread-local, because the harness runs tests in parallel and a process-wide switch would fail
   /// allocations belonging to whatever else was running.
   static DENY_ABOVE: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+  /// Refuse ONLY the 1-based `DENY_NTH`-th allocation request on this thread (`0` = disabled),
+  /// serving every request before and after it.
+  static DENY_NTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  static DENY_NTH_SEEN: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 fn allocated() -> usize {
   ALLOCATED.with(core::cell::Cell::get)
+}
+
+fn alloc_count() -> usize {
+  ALLOC_COUNT.with(core::cell::Cell::get)
 }
 
 /// Runs `body` with allocations over `bytes` refused on this thread.
@@ -101,9 +110,38 @@ fn denying_above<T>(bytes: usize, body: impl FnOnce() -> T) -> T {
   outcome
 }
 
+/// Runs `body` refusing ONLY the 1-based `nth` allocation request on this thread, while serving
+/// all other allocations (including `String` growth for `Display::to_string()`).
+fn denying_nth<T>(nth: usize, body: impl FnOnce() -> T) -> T {
+  DENY_NTH_SEEN.with(|seen| seen.set(0));
+  DENY_NTH.with(|target| target.set(nth));
+  let outcome = body();
+  DENY_NTH.with(|target| target.set(0));
+  DENY_NTH_SEEN.with(|seen| seen.set(0));
+  outcome
+}
+
 fn denied(size: usize) -> bool {
-  DENY_ABOVE
+  let by_size = DENY_ABOVE
     .try_with(|deny| size > deny.get())
+    .unwrap_or(false);
+  if by_size {
+    return true;
+  }
+  DENY_NTH
+    .try_with(|target| {
+      let nth = target.get();
+      if nth == 0 {
+        return false;
+      }
+      DENY_NTH_SEEN
+        .try_with(|seen| {
+          let next = seen.get().saturating_add(1);
+          seen.set(next);
+          next == nth
+        })
+        .unwrap_or(false)
+    })
     .unwrap_or(false)
 }
 
@@ -113,6 +151,7 @@ unsafe impl core::alloc::GlobalAlloc for Counting {
       return core::ptr::null_mut();
     }
     let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get() + layout.size()));
+    let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
     unsafe { core::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
   }
 
@@ -132,6 +171,7 @@ unsafe impl core::alloc::GlobalAlloc for Counting {
       return core::ptr::null_mut();
     }
     let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get() + new_size));
+    let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
     unsafe { core::alloc::GlobalAlloc::realloc(&std::alloc::System, pointer, layout, new_size) }
   }
 }
@@ -1703,5 +1743,171 @@ fn render_with_matches_render_across_all_styles_and_varied_diagnostics() {
         assert_eq!(reused_svg, fresh_svg);
       }
     }
+  }
+}
+
+#[test]
+fn terminal_display_draws_headline_help_and_oom_notice_without_panicking() {
+  use core::fmt::Write as _;
+
+  struct BrokenDisplay;
+  impl core::fmt::Display for BrokenDisplay {
+    fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      Err(core::fmt::Error)
+    }
+  }
+
+  let first: String = (1..=20).map(|n| format!("line_{n:02} value\n")).collect();
+  let second = "other_01\nother_02\n";
+  let src_first = Source::new(&first);
+  let labels = [
+    Label::new(
+      Location::new(
+        0,
+        Span::new(
+          src_first.line(2).unwrap().span().start(),
+          src_first.line(12).unwrap().span().end(),
+        ),
+      ),
+      "multi-line span",
+    ),
+    Label::new(Location::new(1, Span::new(0, 8)), "second file"),
+  ];
+  let message = "type mismatch in diagnostic";
+  let diagnostic = Diagnostic::new(
+    "mylang::display_oom",
+    Severity::Error,
+    &message,
+    Location::new(0, Span::new(0, src_first.line(15).unwrap().span().end())),
+  )
+  .with_primary_label("primary span")
+  .with_labels(&labels)
+  .with_help("check the types");
+  let inputs = [
+    Input::new(src_first).with_origin("first.rs"),
+    Input::new(Source::new(second)).with_origin("second.rs"),
+  ];
+
+  let base = Terminal::with_palette(Theme::new()).with_capability(ColorCapability::TrueColor);
+  for (name, terminal) in [
+    ("rustc", base.like_rustc()),
+    ("miette", base.like_miette()),
+    ("ariadne", base.like_ariadne()),
+    ("codespan", base.like_codespan()),
+  ] {
+    // 1. When nothing is refused, `display().to_string()` is byte-for-byte identical to `render`.
+    let mut expected_full = String::new();
+    terminal
+      .render(&diagnostic, &inputs, &mut expected_full)
+      .expect("render succeeds");
+    let rendered = terminal.display(&diagnostic, &inputs).to_string();
+    assert_eq!(
+      rendered, expected_full,
+      "{name}: display().to_string() disagreed with render()"
+    );
+
+    // Build expected empty-plan fallback output (headline + help + notice).
+    let mut expected_fallback = String::new();
+    terminal
+      .render(&diagnostic, &[], &mut expected_fallback)
+      .expect("empty-inputs render succeeds");
+    expected_fallback.push_str("(source not shown: out of memory)\n");
+
+    // 2. Refusing the 1st allocation request (`k = 1`) must NOT panic on `to_string()`.
+    let first_refused = denying_nth(1, || terminal.display(&diagnostic, &inputs).to_string());
+    assert_eq!(
+      first_refused, expected_fallback,
+      "{name}: k=1 fallback output differed"
+    );
+    assert!(
+      !ends_styled(&first_refused),
+      "{name}: k=1 fallback left SGR open"
+    );
+
+    // 3. Count the exact number of allocations `Plan::build` performs (using `Accepting`, which
+    //    allocates nothing), then refuse every `k` in `1..=plan_allocs` in turn.
+    let mut sink = Accepting::default();
+    let before = alloc_count();
+    terminal
+      .render(&diagnostic, &inputs, &mut sink)
+      .expect("render into Accepting succeeds");
+    let plan_allocs = alloc_count() - before;
+    assert!(
+      plan_allocs >= 4,
+      "{name}: expected multiple plan allocations, saw {plan_allocs}"
+    );
+
+    for k in 1..=plan_allocs {
+      let mut out = String::with_capacity(expected_full.len() + 128);
+      let wrote = denying_nth(k, || {
+        write!(&mut out, "{}", terminal.display(&diagnostic, &inputs))
+      });
+      assert!(
+        wrote.is_ok(),
+        "{name} k={k}/{plan_allocs}: display returned Err on plan OOM"
+      );
+      assert_eq!(
+        out, expected_fallback,
+        "{name} k={k}/{plan_allocs}: unexpected fallback output"
+      );
+      assert!(
+        !ends_styled(&out),
+        "{name} k={k}/{plan_allocs}: fallback left SGR open"
+      );
+
+      // Also verify `to_string()` directly without pre-allocated buffer (because `Plan::build`
+      // runs before any bytes are written to `String`, request `k` is always a plan allocation!).
+      let via_to_string = denying_nth(k, || terminal.display(&diagnostic, &inputs).to_string());
+      assert_eq!(
+        via_to_string, expected_fallback,
+        "{name} k={k}/{plan_allocs}: to_string() fallback differed"
+      );
+    }
+
+    // 4. A failing caller `diagnostic.message()` Display or a refusing formatter still returns
+    //    `Err(fmt::Error)` and leaves no SGR sequence open.
+    let bad = Diagnostic::new(
+      "mylang::display_bad_msg",
+      Severity::Error,
+      &BrokenDisplay,
+      Location::new(0, Span::new(0, 4)),
+    );
+    let mut bad_out = String::new();
+    assert!(
+      write!(&mut bad_out, "{}", terminal.display(&bad, &inputs)).is_err(),
+      "{name}: failing message Display must propagate Err(fmt::Error)"
+    );
+    assert!(
+      !ends_styled(&bad_out),
+      "{name}: failing message Display left SGR open"
+    );
+
+    let mut refusing = Recording::new(8);
+    assert!(
+      write!(&mut refusing, "{}", terminal.display(&diagnostic, &inputs)).is_err(),
+      "{name}: refusing writer must propagate Err(fmt::Error)"
+    );
+    assert!(
+      !ends_styled(&refusing.offered),
+      "{name}: refusing writer left SGR open"
+    );
+
+    // And refusing writer during the OOM fallback path also propagates `Err(fmt::Error)` cleanly.
+    let mut refusing_fallback = Recording::new(8);
+    assert!(
+      denying_nth(1, || {
+        write!(
+          &mut refusing_fallback,
+          "{}",
+          terminal.display(&diagnostic, &inputs)
+        )
+      })
+      .is_err(),
+      "{name}: refusing writer on fallback must propagate Err(fmt::Error)"
+    );
+    assert!(
+      !ends_styled(&refusing_fallback.offered),
+      "{name}: refusing writer on fallback left SGR open"
+    );
   }
 }

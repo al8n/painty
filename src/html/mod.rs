@@ -225,8 +225,8 @@ impl Html {
 
   /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
   ///
-  /// Does not allocate on its own; formatting it writes directly into the formatter via
-  /// [`render`](Self::render).
+  /// HTML rendering allocates nothing on its own, so formatting can fail only if the formatter or
+  /// a caller [`fmt::Display`] message returns an error.
   #[inline]
   #[must_use]
   pub const fn display<'a>(
@@ -264,8 +264,8 @@ impl Html {
 
 /// A [`fmt::Display`] wrapper returned by [`Html::display`].
 ///
-/// Streams the HTML render directly into whatever formatter writes it, without buffering an
-/// intermediate string.
+/// Streams the HTML render directly into the formatter without allocating, so formatting can fail
+/// only if the formatter or a caller [`fmt::Display`] message returns an error.
 #[derive(Debug, Clone, Copy)]
 pub struct Rendered<'a> {
   html: &'a Html,

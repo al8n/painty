@@ -56,16 +56,6 @@ mod terminal_doors {
       assert!(!format!("{copy:?}").is_empty());
       assert_eq!(format!("{rendered}"), expected);
       assert_eq!(format!("{copy}"), expected);
-
-      #[cfg(feature = "svg")]
-      {
-        let mut expected_svg = String::new();
-        terminal
-          .render_svg(&diagnostic, &inputs, &mut expected_svg)
-          .expect("render_svg");
-        let svg_rendered = terminal.display_svg(&diagnostic, &inputs);
-        assert_eq!(format!("{svg_rendered}"), expected_svg);
-      }
     }
   }
 
