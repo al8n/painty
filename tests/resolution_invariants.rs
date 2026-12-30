@@ -51,7 +51,7 @@ impl Rng {
 /// combining mark whose character count and grapheme count disagree, and a tab.
 const PIECES: &[&str] = &[
   "a", "bc", "word", "  ", "\t", "\n", "\r\n", "\r", "\n\r", "\r\r", "é", "日本", "🎨", "e\u{301}",
-  "",
+  "\u{200b}", "",
 ];
 
 fn generate(rng: &mut Rng) -> String {

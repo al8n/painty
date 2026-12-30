@@ -41,9 +41,9 @@
 //! offset. On an eight-megabyte line that scan measures around 58 ms and dominates everything else.
 //!
 //! So what is asserted is the property that CAN hold — the renderer's own geometry costs the window
-//! and not the line — and it is asserted at `Terminal::underline`, the public entry to that
-//! geometry, rather than at `render`, where the scan would drown it. Claiming a bound the code
-//! cannot keep is the failure this file exists to prevent.
+//! and not the line — and it is asserted beside the renderer in `src/terminal/tests.rs` rather than
+//! at `render`, where the layer-2 scan would drown it. Claiming a bound the code cannot keep is the
+//! failure this file exists to prevent.
 //!
 //! # Why the counting allocator lives in its own test binary
 //!
@@ -375,11 +375,10 @@ fn render_into(case: &Case, out: &mut impl core::fmt::Write) -> core::fmt::Resul
     Location::new(0, case.span),
   )
   .with_primary_label("here");
-  Terminal::plain().with_tab_width(case.tab_width).render(
-    &diagnostic,
-    &[Input::new(Source::new(&case.text))],
-    out,
-  )
+  Terminal::plain()
+    .with_width(Terminal::<Theme>::max_rendered_width())
+    .with_tab_width(case.tab_width)
+    .render(&diagnostic, &[Input::new(Source::new(&case.text))], out)
 }
 
 #[test]
@@ -858,66 +857,6 @@ fn a_refused_write_is_reported_and_leaves_no_style_open() {
   }
 }
 
-/// How long the renderer's own geometry takes on a line of `megabytes`, with the span placed past
-/// the drawable window so that the answer is an elision marker either way.
-///
-/// Repeated in three batches, because one call at this size is a few hundred microseconds and a
-/// single sample of that is mostly timer. The line is built before the batches, and their minimum
-/// drops a one-sided scheduling delay rather than turning it into apparent geometry growth.
-fn geometry_cost(megabytes: usize) -> core::time::Duration {
-  const BATCHES: usize = 3;
-
-  let text = format!("{}\n", "a".repeat(megabytes * 1_000_000));
-  let source = Source::new(&text);
-  let far = megabytes * 1_000_000 - 10;
-  let region = source.resolve(Span::new(far, far + 5));
-  let line = region.lines().next().expect("a line");
-  let terminal = Terminal::plain();
-  let _ = terminal.underline(line);
-
-  (0..BATCHES)
-    .map(|_| {
-      let started = std::time::Instant::now();
-      for _ in 0..20 {
-        core::hint::black_box(terminal.underline(core::hint::black_box(line)));
-      }
-      started.elapsed()
-    })
-    .min()
-    .expect("three batches")
-}
-
-#[test]
-fn the_geometry_costs_the_window_and_not_the_line() {
-  // Dimension 5. `underline` asked `columns_for` for exact columns and clipped them afterwards, so
-  // a span past the window walked every placement unit in the line — grapheme segmentation over
-  // twenty million of them — to produce a caret under an elision mark. Work with no output at all.
-  //
-  // A RATIO and not a threshold, deliberately. Machine speed cancels, so this cannot flake on a
-  // loaded runner or pass on a fast one, and it states the actual property: the cost does not
-  // depend on the length of the line. Measured while writing it, in the same debug profile the
-  // suite runs in:
-  //
-  //   bounded    1 MB 0.7689 ms/call   8 MB 0.7720 ms/call   ratio 1.004
-  //   unbounded  1 MB 187.53 ms/call   8 MB 1482.90 ms/call  ratio 7.91
-  //
-  // Eight times the line for the same window, so a walk of the line shows up as very nearly eight
-  // and a walk of the window as very nearly one. Three is a wide corridor between them.
-  let small = geometry_cost(1);
-  let large = geometry_cost(8);
-  assert!(
-    small > core::time::Duration::from_micros(50),
-    "the smaller measurement is {small:?}, too close to the timer to divide by"
-  );
-
-  let growth = large.as_secs_f64() / small.as_secs_f64();
-  assert!(
-    growth < 3.0,
-    "eight times the line cost {growth:.2} times the geometry ({small:?} then {large:?}) — the walk \
-     is following the line rather than stopping at the window"
-  );
-}
-
 /// The two halves of the size contract, stated as one inequality.
 ///
 /// `max_rendered_width` bounds the EXCERPT and not the caller's own strings, so what a render
@@ -1108,6 +1047,7 @@ mod the_size_contract {
 
       let mut out = Accepting::default();
       Terminal::plain()
+        .with_width(Terminal::<Theme>::max_rendered_width())
         .render(&diagnostic, &[Input::new(Source::new(&text))], &mut out)
         .expect("a counting writer never refuses");
       out.taken
@@ -1145,6 +1085,7 @@ mod the_size_contract {
     .with_primary_label("here")
     .with_labels(&labels);
     Terminal::plain()
+      .with_width(Terminal::<Theme>::max_rendered_width())
       .render(&diagnostic, &[Input::new(Source::new(&text))], &mut frame)
       .expect("a String is writable");
     assert_eq!(
@@ -1295,9 +1236,9 @@ fn passes_over_layer_two(megabytes: usize, offset: usize, positions: usize) -> f
 
 #[test]
 fn the_renderer_adds_a_bounded_number_of_passes_over_the_input() {
-  // The render-level companion to `the_geometry_costs_the_window_and_not_the_line`, which asserts
-  // at `underline` — and that is exactly why a second unbounded pass in the SHIPPING path survived
-  // it. A property held at a helper says nothing about the function that ships.
+  // The render-level companion to `the_geometry_costs_the_window_and_not_the_line` in
+  // `src/terminal/tests.rs` — and that is exactly why a second unbounded pass in the SHIPPING path
+  // survived it. A property held at a helper says nothing about the function that ships.
   //
   // What cannot be asserted here is that a render is bounded, because it is not and no budget can
   // make it so: layer 2 turns a byte offset into a line and column by scanning to it, and finding

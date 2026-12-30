@@ -1273,3 +1273,132 @@ fn a_thousand_diagnostics_read_the_source_in_one_pass() {
     );
   }
 }
+
+#[cfg(any(feature = "terminal", feature = "html"))]
+#[test]
+fn the_line_before_one_is_the_line_the_walk_would_have_reached() {
+  for text in [
+    "",
+    "single",
+    "\n",
+    "\r\n",
+    "\r",
+    "\n\r",
+    "one\ntwo\nthree\n",
+    "one\r\ntwo\rthree\nfour",
+    "α\n\r\n日本語\r🎨",
+  ] {
+    let unindexed = Source::new(text);
+    let mut storage = std::vec![0u32; LineIndex::count(text)];
+    let index = LineIndex::build(text, &mut storage).expect("short text fits in u32");
+    let indexed = Source::with_index(text, index);
+
+    let all: std::vec::Vec<_> = unindexed.lines().collect();
+    assert_eq!(
+      unindexed.line_before(all[0]),
+      None,
+      "{text:?}: before line 1"
+    );
+    assert_eq!(
+      indexed.line_before(all[0]),
+      None,
+      "{text:?}: indexed before line 1"
+    );
+
+    for pair in all.windows(2) {
+      let prev = pair[0];
+      let next = pair[1];
+      assert_eq!(
+        unindexed.line_before(next),
+        Some(prev),
+        "{text:?}: unindexed line_before({})",
+        next.number()
+      );
+      assert_eq!(
+        indexed.line_before(next),
+        Some(prev),
+        "{text:?}: indexed line_before({})",
+        next.number()
+      );
+      assert_eq!(
+        unindexed.line_after(prev),
+        Some(next),
+        "{text:?}: round-trip line_after({})",
+        prev.number()
+      );
+    }
+  }
+}
+
+#[cfg(feature = "terminal")]
+#[test]
+fn indexed_walk_counts_ascending_columns_on_one_line_in_one_pass_and_matches_unindexed_in_any_order()
+ {
+  // 1. Ascending marks along one long indexed line must scan the line once (`<= line.len()`), not
+  //    once per mark (`k * line.len()`).
+  let mut long_line = std::string::String::new();
+  for _ in 0..2_000 {
+    long_line.push_str("abc\u{e9}\u{65e5}\u{1f3a8}");
+  }
+  let line_len = long_line.len();
+  let mut storage = std::vec![0u32; LineIndex::count(&long_line)];
+  let index = LineIndex::build(&long_line, &mut storage).expect("index builds");
+  let indexed = Source::with_index(&long_line, index);
+  let unindexed = Source::new(&long_line);
+
+  let mut offsets = std::vec::Vec::new();
+  for step in 1..=50usize {
+    let raw = (line_len / 50) * step;
+    let clamped = unindexed.clamped(Span::empty(raw)).start();
+    offsets.push(clamped);
+  }
+
+  let expected: std::vec::Vec<_> = offsets
+    .iter()
+    .map(|&off| unindexed.resolve(Span::empty(off)).start())
+    .collect();
+
+  reset_scanned();
+  let mut walk = super::Walk::new(indexed);
+  for (&off, &exp) in offsets.iter().zip(&expected) {
+    let got = walk.open(Span::empty(off)).at();
+    assert_eq!(got, exp, "ascending indexed walk disagreed at offset {off}");
+  }
+  let ascending_scanned = scanned_bytes();
+  assert!(
+    ascending_scanned <= line_len,
+    "ascending indexed walk scanned {ascending_scanned} bytes for 50 marks on a {line_len}-byte line"
+  );
+
+  // 2. Same line and multi-line inputs with LF, CRLF, CR, and multi-byte UTF-8: marks queried in
+  //    ascending, descending, and interleaved orders must match unindexed `Source::resolve`.
+  let mixed = "αβγδεζηθικ\r\n日本語🎨é\rone\ntwo\r\nthree";
+  let mut mixed_storage = std::vec![0u32; LineIndex::count(mixed)];
+  let mixed_idx = LineIndex::build(mixed, &mut mixed_storage).expect("index builds");
+  let mixed_indexed = Source::with_index(mixed, mixed_idx);
+  let mixed_unindexed = Source::new(mixed);
+  let mut mixed_walk = super::Walk::new(mixed_indexed);
+
+  let mut query_order: std::vec::Vec<usize> = (0..=mixed.len()).collect();
+  // Interleave ascending, descending, duplicates, and cross-line jumps.
+  let mut mixed_queries = std::vec::Vec::new();
+  mixed_queries.extend_from_slice(&query_order);
+  query_order.reverse();
+  mixed_queries.extend_from_slice(&query_order);
+  for i in 0..=mixed.len() {
+    mixed_queries.push(i);
+    mixed_queries.push(mixed.len() - i);
+    mixed_queries.push(i);
+  }
+  for off in mixed_queries {
+    let span = Span::new(off, (off + 4).min(mixed.len()));
+    let opening = mixed_walk.open(span);
+    let region = mixed_unindexed.resolve(span);
+    assert_eq!(opening.at(), region.start(), "mixed order @ {off}");
+    assert_eq!(
+      Some(opening.line()),
+      region.lines().next(),
+      "mixed line @ {off}"
+    );
+  }
+}
