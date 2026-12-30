@@ -20,8 +20,9 @@ exclude = ["/.github/", "/ci/", "/.codecov.yml"]
 
 [features]
 default = []
-std = []
-terminal = ["std", "dep:unicode-width", "dep:unicode-segmentation", "dep:anstyle"]
+alloc = []
+std = ["anstyle?/std"]
+terminal = ["alloc", "dep:unicode-width", "dep:unicode-segmentation", "dep:anstyle"]
 html = []
 model = []
 # A second surface under the terminal renderer rather than a renderer of its own, which is why it
@@ -30,7 +31,7 @@ svg = ["terminal"]
 tokora = ["dep:tokora"]
 
 [dependencies]
-anstyle = { version = "1", optional = true }
+anstyle = { version = "1", default-features = false, optional = true }
 tokora = { version = "0.14", default-features = false, optional = true }
 # Exact because both releases carry Unicode 18.0.0, the data surveyed by the placement tests.
 # Update them together only after re-deriving `DIVERGENCE` and `PLACEMENTS`.

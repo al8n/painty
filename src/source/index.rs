@@ -38,7 +38,7 @@ pub(super) fn check_text_len(len: usize) -> Result<u32, LineIndexError> {
 /// Built once in a single pass and handed to [`Source::with_index`](crate::Source::with_index) so
 /// that lookups by offset binary-search the line starts instead of scanning from the top of the
 /// text. Because it borrows caller-supplied storage (`&'i [u32]`), it allocates nothing and works
-/// in `no_std` builds; with the `std` feature, `LineIndexBuf` owns its own buffer.
+/// in `no_std` builds; with the `alloc` or `std` feature, `LineIndexBuf` owns its own buffer.
 ///
 /// Offsets are stored as `u32` to keep the table compact. [`build`](Self::build) refuses any text
 /// longer than `u32::MAX` bytes with [`LineIndexError::TextTooLong`] rather than clamping; callers
@@ -131,7 +131,7 @@ impl<'i> LineIndex<'i> {
 /// through [`as_index`](Self::as_index).
 ///
 /// ```
-/// # #[cfg(feature = "std")] {
+/// # #[cfg(any(feature = "std", feature = "alloc"))] {
 /// use painty::{LineIndexBuf, Source};
 ///
 /// let text = "alpha\nbeta\ngamma\n";
@@ -142,15 +142,15 @@ impl<'i> LineIndex<'i> {
 /// assert_eq!(source.line(3).unwrap().text(), "gamma");
 /// # }
 /// ```
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LineIndexBuf {
   starts: std::vec::Vec<u32>,
   text_len: u32,
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "alloc"))]
 impl LineIndexBuf {
   /// Indexes the starting byte offset of every line in `text` in a single pass.
   ///

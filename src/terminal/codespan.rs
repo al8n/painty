@@ -170,7 +170,7 @@ impl Presentation for Codespan {
 
   fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
     paint.pad(gutter - digits(number))?;
-    paint.styled(Role::LineNumber, &number.to_string())?;
+    paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
     paint.styled(Role::Gutter, BAR.encode_utf8(&mut [0; 4]))?;
     paint.frame_char(' ')

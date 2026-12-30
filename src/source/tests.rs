@@ -401,7 +401,7 @@ fn a_walk_handed_a_span_behind_it_restarts_rather_than_answering_from_where_it_i
     let source = Source::new(text);
     let mut walk = super::Walk::new(source);
 
-    let offsets: Vec<usize> = (0..=text.len()).rev().collect();
+    let offsets: std::vec::Vec<usize> = (0..=text.len()).rev().collect();
     for offset in offsets {
       let span = Span::empty(offset);
       let opening = walk.open(span);
@@ -433,7 +433,7 @@ fn a_walk_asked_to_close_behind_itself_restarts_too() {
     let source = Source::new(text);
     let mut walk = super::Walk::new(source);
 
-    let starts: Vec<usize> = (0..=text.len()).rev().collect();
+    let starts: std::vec::Vec<usize> = (0..=text.len()).rev().collect();
     for start in starts {
       let span = Span::new(start, text.len());
       let opening = walk.open(span);
@@ -463,7 +463,7 @@ fn the_line_after_one_is_the_line_the_walk_would_have_reached() {
   // source with no trailing break ends where its text does.
   for (text, why) in WALKED {
     let source = Source::new(text);
-    let walked: Vec<crate::Line<'_>> = source.lines().collect();
+    let walked: std::vec::Vec<crate::Line<'_>> = source.lines().collect();
     for pair in walked.windows(2) {
       assert_eq!(source.line_after(pair[0]), Some(pair[1]), "{text:?}: {why}");
     }
@@ -694,7 +694,7 @@ fn line_index_count_and_build_handle_all_breaks_and_errors() {
   }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "alloc"))]
 #[test]
 fn line_index_buf_matches_borrowed_line_index() {
   for text in [

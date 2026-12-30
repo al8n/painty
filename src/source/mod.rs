@@ -9,7 +9,7 @@ mod index;
 mod line;
 mod region;
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "alloc"))]
 pub use index::LineIndexBuf;
 pub use index::{LineIndex, LineIndexError};
 pub use line::{Line, LineBreak, Lines};
@@ -631,6 +631,23 @@ impl<'a> Source<'a> {
     )
   }
 
+  /// Reconstructs a [`Line`] from previously resolved parts in O(1).
+  #[cfg(feature = "terminal")]
+  #[inline]
+  pub(crate) fn line_from_parts(
+    &self,
+    number: u64,
+    span: Span,
+    line_break: Option<LineBreak>,
+  ) -> Line<'a> {
+    Line::from_parts(
+      number,
+      span.start(),
+      &self.text[span.start()..span.end()],
+      line_break,
+    )
+  }
+
   /// The byte range `span` resolves to: the inversion repaired first, then each end moved out to
   /// its atom.
   ///
@@ -956,6 +973,11 @@ impl<'a> Walk<'a> {
     }
   }
 
+  #[cfg(feature = "terminal")]
+  pub(crate) fn close_span(&mut self, span: Span) -> RegionLine<'a> {
+    region::clip(self.closes_on(span.end()), span)
+  }
+
   /// Returns the LAST line `opening`'s span is drawn on, with the part of it that falls there.
   ///
   /// Exactly `source.resolve(span).lines().last().unwrap()`. Only meaningful for a span that
@@ -965,10 +987,9 @@ impl<'a> Walk<'a> {
   /// Forward from wherever the walk has got to, so a caller that interleaves this with
   /// [`open`](Self::open) in ascending offset order pays for one pass over the input rather than
   /// two. Total anyway: a span behind the cursor restarts the walk, on the same terms as `open`.
-  #[cfg(feature = "terminal")]
+  #[cfg(all(test, feature = "terminal"))]
   pub(crate) fn close(&mut self, opening: &Opening<'a>) -> RegionLine<'a> {
-    let span = opening.span;
-    region::clip(self.closes_on(span.end()), span)
+    self.close_span(opening.span)
   }
 
   /// The line `cursor` stands on, scanned once and then remembered.
