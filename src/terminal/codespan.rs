@@ -35,7 +35,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation},
   render::{Block, Phrase, digits, slot},
 };
 use crate::{Diagnostic, Role};
@@ -129,14 +129,20 @@ impl Presentation for Codespan {
   /// Recorded rather than differentiated. Two renderers designed independently arrived at the same
   /// header, and inventing a difference to make this method carry one would be the opposite of what
   /// the styles are here to measure.
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result {
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result {
     let severity = diagnostic.severity();
     paint.styled(Role::Severity(severity), severity.as_str())?;
     paint.styled(Role::Code, "[")?;
-    paint.styled(Role::Code, diagnostic.code())?;
+    paint.styled_linked(Role::Code, diagnostic.code(), link)?;
     paint.styled(Role::Code, "]")?;
     paint.frame(": ")?;
-    paint.shown(diagnostic.message())?;
+    paint.shown(message)?;
     paint.newline()
   }
 
@@ -266,14 +272,16 @@ impl Presentation for Codespan {
   }
 
   /// `= ` and the caller's own words, with no word of this crate's in front of them.
-  ///
-  /// The bullet is where [`Rustc`](super::rustc::Rustc)'s is and what follows it is not: the crate
-  /// this style is named for renders a note as the note, on the reasoning that a producer writing
-  /// "consider using a wildcard pattern" has already said what kind of thing it is.
-  fn help(&self, paint: &mut Painter<'_>, gutter: u64, help: &str, _drawn: Drawn) -> fmt::Result {
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    row: FooterRow<'_>,
+    _context: FooterContext,
+  ) -> fmt::Result {
     paint.pad(gutter + 1)?;
     paint.frame("= ")?;
-    paint.styled(Role::Help, help)?;
+    paint.styled(row.kind.role(), row.text)?;
     paint.newline()
   }
 

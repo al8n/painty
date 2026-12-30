@@ -10,7 +10,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation},
   render::{Block, Phrase, digits},
 };
 use crate::{Diagnostic, Role, Severity};
@@ -91,16 +91,22 @@ impl Miette {
 }
 
 impl Presentation for Miette {
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result {
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result {
     let severity = diagnostic.severity();
-    paint.styled(Role::Code, diagnostic.code())?;
+    paint.styled_linked(Role::Code, diagnostic.code(), link)?;
     paint.frame("\n\n  ")?;
     paint.styled(
       Role::Severity(severity),
       glyph(severity).encode_utf8(&mut [0; 4]),
     )?;
     paint.frame_char(' ')?;
-    paint.shown(diagnostic.message())?;
+    paint.shown(message)?;
     paint.newline()
   }
 
@@ -296,11 +302,18 @@ impl Presentation for Miette {
 
   /// At a fixed indent rather than under the gutter: the box has closed by the time this is
   /// written, so there is no gutter left to align to.
-  fn help(&self, paint: &mut Painter<'_>, _gutter: u64, help: &str, _drawn: Drawn) -> fmt::Result {
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    _gutter: u64,
+    row: FooterRow<'_>,
+    _context: FooterContext,
+  ) -> fmt::Result {
+    let role = row.kind.role();
     paint.frame("  ")?;
-    paint.styled(Role::Help, "help")?;
+    paint.styled(role, row.kind.lower())?;
     paint.frame(": ")?;
-    paint.styled(Role::Help, help)?;
+    paint.styled(role, row.text)?;
     paint.newline()
   }
 
