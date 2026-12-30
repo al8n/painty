@@ -395,14 +395,15 @@ impl<'a> LineCells<'a> {
       };
     }
 
-    // Slice a bounded byte neighborhood centered on the anchor mark (`marks[0]`, primary or
-    // earliest caller-order mark) so segmentation never examines more than `budget.bytes` bytes.
-    let anchor = &marks[0].within;
+    // Slice a bounded byte neighborhood centered on the anchor mark's focus point (`marks[0]`,
+    // primary or earliest caller-order mark) so segmentation never examines more than
+    // `budget.bytes` bytes.
+    let anchor_focus = marks[0].focus_byte();
     let (raw_lo, raw_hi) = if text.len() <= byte_cap {
       (0, text.len())
     } else {
       let half = byte_cap / 2;
-      let lo = anchor.start.saturating_sub(half).min(text.len() - byte_cap);
+      let lo = anchor_focus.saturating_sub(half).min(text.len() - byte_cap);
       (lo, lo + byte_cap)
     };
     let mut slice_lo = raw_lo;
@@ -454,30 +455,21 @@ impl<'a> LineCells<'a> {
     let safe_hi = slice_lo + safe_end;
     let safe = &text[safe_lo..safe_hi];
 
-    // Snap the anchor mark to whole grapheme-cluster boundaries in `safe`.
-    let a_lo = anchor.start.clamp(safe_lo, safe_hi) - safe_lo;
-    let a_hi = anchor.end.clamp(safe_lo, safe_hi) - safe_lo;
-    let mut f_start = cluster_start_at(safe, a_lo);
-    let mut f_end = if a_hi == a_lo {
-      next_cluster(safe, f_start).unwrap_or(f_start)
-    } else {
-      cluster_end_at(safe, a_hi)
-    };
+    // Snap the anchor mark's focus range to whole grapheme-cluster boundaries in `safe`.
+    let (mut f_start, mut f_end) = focus_range_in(safe, safe_lo, safe_hi, &marks[0]);
 
-    // Frame additional marks on the same line when they fit together with the anchor inside the
-    // available window width; marks too far away stay outside and point at `…`.
+    // Frame additional marks on the same line when their focus fits together with the anchor
+    // inside the available window width; marks too far away stay outside and point at `…`.
     for mark in &marks[1..] {
-      if mark.within.end < safe_lo || mark.within.start > safe_hi {
+      let focus = mark.focus_byte();
+      let outside = match mark.focus {
+        Focus::Start => mark.within.end < safe_lo || mark.within.start > safe_hi,
+        Focus::End => focus < safe_lo || focus > safe_hi,
+      };
+      if outside {
         continue;
       }
-      let m_lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
-      let m_hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
-      let m_start = cluster_start_at(safe, m_lo);
-      let m_end = if m_hi == m_lo {
-        next_cluster(safe, m_start).unwrap_or(m_start)
-      } else {
-        cluster_end_at(safe, m_hi)
-      };
+      let (m_start, m_end) = focus_range_in(safe, safe_lo, safe_hi, mark);
       let cand_s = f_start.min(m_start);
       let cand_e = f_end.max(m_end);
       let need_left = cand_s > 0 || left_byte_cut;
@@ -791,6 +783,17 @@ pub(crate) struct Budget {
   pub(crate) bytes: u64,
 }
 
+/// Which part of a [`Mark`] row windowing centers on when a long line must be cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+  /// Focus on the mark's covered span from its start (the default for single-line and opening
+  /// marks).
+  Start,
+  /// Focus on the last grapheme cluster covered by the mark (used for multi-line closing marks
+  /// whose covered prefix starts at byte 0 of the line).
+  End,
+}
+
 /// One span to be marked on a line, whatever the caller needs to remember about it, and the display
 /// columns [`LineCells::place_marks`] gave it.
 ///
@@ -801,6 +804,8 @@ pub(crate) struct Budget {
 pub(crate) struct Mark<T> {
   /// The bytes to mark, as the caller knows them: absolute, and not yet clamped to any line.
   covered: Span,
+  /// Which end of `covered` windowing keeps visible when the line does not fit.
+  focus: Focus,
   /// Those bytes as the walk compares them — line-relative and clamped in. Set by
   /// [`LineCells::place_marks`], which is the only thing that knows which line this is against.
   within: core::ops::Range<usize>,
@@ -819,11 +824,18 @@ pub(crate) struct Mark<T> {
 }
 
 impl<T> Mark<T> {
-  /// A mark over `covered`, not yet placed.
+  /// A mark over `covered`, not yet placed, focusing from the start of `covered`.
   #[inline]
   pub(crate) const fn new(covered: Span, payload: T) -> Self {
+    Self::with_focus(covered, Focus::Start, payload)
+  }
+
+  /// A mark over `covered` with an explicit windowing [`Focus`].
+  #[inline]
+  pub(crate) const fn with_focus(covered: Span, focus: Focus, payload: T) -> Self {
     Self {
       covered,
+      focus,
       within: 0..0,
       first: None,
       last: None,
@@ -831,6 +843,15 @@ impl<T> Mark<T> {
       in_window: false,
       columns: 0..0,
       payload,
+    }
+  }
+
+  /// The line-relative byte offset this mark wants kept in view when cutting a line.
+  #[inline]
+  const fn focus_byte(&self) -> usize {
+    match self.focus {
+      Focus::Start => self.within.start,
+      Focus::End => self.within.end,
     }
   }
 
@@ -1054,6 +1075,40 @@ impl BackwardMeasure {
       Some(tail) => {
         let base = start_column - 1;
         next_stop(base + self.before_tab, self.tab_width) - base + tail
+      }
+    }
+  }
+}
+
+fn prev_cluster(safe: &str, pos: usize) -> Option<usize> {
+  GraphemeCursor::new(pos, safe.len(), true)
+    .prev_boundary(safe, 0)
+    .ok()
+    .flatten()
+}
+
+fn focus_range_in<T>(safe: &str, safe_lo: usize, safe_hi: usize, mark: &Mark<T>) -> (usize, usize) {
+  let lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
+  let hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
+  match mark.focus {
+    Focus::Start => {
+      let start = cluster_start_at(safe, lo);
+      let end = if hi == lo {
+        next_cluster(safe, start).unwrap_or(start)
+      } else {
+        cluster_end_at(safe, hi)
+      };
+      (start, end)
+    }
+    Focus::End => {
+      if mark.within.start == mark.within.end {
+        let start = cluster_start_at(safe, hi);
+        let end = next_cluster(safe, start).unwrap_or(start);
+        (start, end)
+      } else {
+        let end = cluster_end_at(safe, hi);
+        let start = prev_cluster(safe, end).unwrap_or(end);
+        (start, end)
       }
     }
   }
