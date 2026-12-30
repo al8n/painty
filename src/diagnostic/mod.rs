@@ -5,14 +5,18 @@
 //! not here, for the same reason.
 
 mod location;
+mod note;
 mod path;
 mod severity;
 mod span;
+mod suggestion;
 
 pub use location::{Label, Location};
+pub use note::{Note, NoteKind};
 pub use path::PathSegment;
 pub use severity::Severity;
 pub use span::Span;
+pub use suggestion::{Applicability, Edit, Suggestion};
 
 #[cfg(test)]
 mod tests;
@@ -60,10 +64,11 @@ use core::fmt;
 /// [`primary`](Self::primary) position. The rest are `with_*`.
 ///
 /// ```
-/// use painty::{Diagnostic, Label, Location, Severity, Span};
+/// use painty::{Diagnostic, Label, Location, Note, Severity, Span};
 ///
 /// let message = format_args!("`{}` is defined twice", "width");
 /// let labels = [Label::new(Location::new(0, Span::new(8, 13)), "first defined here")];
+/// let notes = [Note::help("rename one of the two definitions")];
 ///
 /// let diagnostic = Diagnostic::new(
 ///   "mylang::resolve::redefined",
@@ -73,11 +78,11 @@ use core::fmt;
 /// )
 /// .with_primary_label("redefined here")
 /// .with_labels(&labels)
-/// .with_help("rename one of the two definitions");
+/// .with_notes(&notes);
 ///
 /// assert_eq!(diagnostic.code(), "mylang::resolve::redefined");
 /// assert_eq!(diagnostic.labels().len(), 1);
-/// assert_eq!(diagnostic.help(), Some("rename one of the two definitions"));
+/// assert_eq!(diagnostic.notes(), &notes);
 /// assert_eq!(diagnostic.message().to_string(), "`width` is defined twice");
 /// ```
 #[derive(Clone, Copy)]
@@ -89,7 +94,12 @@ pub struct Diagnostic<'a> {
   primary_label: Option<&'a str>,
   labels: &'a [Label<'a>],
   path: &'a [PathSegment<'a>],
-  help: Option<&'a str>,
+  notes: &'a [Note<'a>],
+  suggestions: &'a [Suggestion<'a>],
+  related: &'a [Diagnostic<'a>],
+  url: Option<&'a str>,
+  unnecessary: bool,
+  deprecated: bool,
 }
 
 impl<'a> Diagnostic<'a> {
@@ -115,7 +125,12 @@ impl<'a> Diagnostic<'a> {
       primary_label: None,
       labels: &[],
       path: &[],
-      help: None,
+      notes: &[],
+      suggestions: &[],
+      related: &[],
+      url: None,
+      unnecessary: false,
+      deprecated: false,
     }
   }
 
@@ -148,11 +163,51 @@ impl<'a> Diagnostic<'a> {
     self
   }
 
-  /// Attaches the line saying what the reader can do about it.
+  /// Attaches ordered notes and help lines under this diagnostic.
   #[inline]
   #[must_use]
-  pub const fn with_help(mut self, help: &'a str) -> Self {
-    self.help = Some(help);
+  pub const fn with_notes(mut self, notes: &'a [Note<'a>]) -> Self {
+    self.notes = notes;
+    self
+  }
+
+  /// Attaches suggested code changes under this diagnostic.
+  #[inline]
+  #[must_use]
+  pub const fn with_suggestions(mut self, suggestions: &'a [Suggestion<'a>]) -> Self {
+    self.suggestions = suggestions;
+    self
+  }
+
+  /// Attaches related diagnostics drawn underneath this one.
+  #[inline]
+  #[must_use]
+  pub const fn with_related(mut self, related: &'a [Diagnostic<'a>]) -> Self {
+    self.related = related;
+    self
+  }
+
+  /// Attaches a documentation address for this diagnostic's rule.
+  #[inline]
+  #[must_use]
+  pub const fn with_url(mut self, url: &'a str) -> Self {
+    self.url = Some(url);
+    self
+  }
+
+  /// Marks the subject of this diagnostic as unnecessary or unused.
+  #[inline]
+  #[must_use]
+  pub const fn with_unnecessary(mut self) -> Self {
+    self.unnecessary = true;
+    self
+  }
+
+  /// Marks the subject of this diagnostic as deprecated or obsolete.
+  #[inline]
+  #[must_use]
+  pub const fn with_deprecated(mut self) -> Self {
+    self.deprecated = true;
     self
   }
 
@@ -172,21 +227,6 @@ impl<'a> Diagnostic<'a> {
   #[inline]
   pub const fn message(&self) -> &'a dyn fmt::Display {
     self.message
-  }
-
-  /// The same diagnostic, saying `message` instead of its own.
-  ///
-  /// Crate-internal, and for one caller: a renderer that has to walk a diagnostic **twice** must
-  /// not ask a caller's [`Display`](fmt::Display) twice, because a stateful one is entitled to
-  /// answer differently. It formats the message once and re-attaches the result here, so the second
-  /// walk reads a `&str` — see
-  /// [`Terminal::render_svg`](crate::terminal::Terminal::render_svg).
-  ///
-  /// Functional update rather than a rebuilt value, deliberately: a field added to this type is
-  /// carried over by the `..` and would be silently dropped by a builder chain.
-  #[cfg(feature = "svg")]
-  pub(crate) fn saying(&self, message: &'a dyn fmt::Display) -> Self {
-    Self { message, ..*self }
   }
 
   /// Returns the position the diagnostic is about.
@@ -214,16 +254,75 @@ impl<'a> Diagnostic<'a> {
     self.path
   }
 
-  /// Returns what the reader can do about it, where the rule had something actionable to say.
+  /// Returns the ordered notes and help lines attached to this diagnostic.
   #[inline]
-  pub const fn help(&self) -> Option<&'a str> {
-    self.help
+  pub const fn notes(&self) -> &'a [Note<'a>] {
+    self.notes
+  }
+
+  /// Returns the suggestions attached to this diagnostic.
+  #[inline]
+  pub const fn suggestions(&self) -> &'a [Suggestion<'a>] {
+    self.suggestions
+  }
+
+  /// Returns the related diagnostics attached to this diagnostic.
+  #[inline]
+  pub const fn related(&self) -> &'a [Diagnostic<'a>] {
+    self.related
+  }
+
+  /// Returns the documentation address attached to this diagnostic, if any.
+  #[inline]
+  pub const fn url(&self) -> Option<&'a str> {
+    self.url
+  }
+
+  /// Returns whether this diagnostic marks its subject as unnecessary.
+  #[inline]
+  pub const fn is_unnecessary(&self) -> bool {
+    self.unnecessary
+  }
+
+  /// Returns whether this diagnostic marks its subject as deprecated.
+  #[inline]
+  pub const fn is_deprecated(&self) -> bool {
+    self.deprecated
+  }
+
+  /// How deep related diagnostics are ever drawn, by any output.
+  #[inline]
+  #[must_use]
+  pub const fn max_related_depth() -> usize {
+    8
+  }
+
+  /// How many related diagnostics one render ever draws, at all depths together.
+  #[inline]
+  #[must_use]
+  pub const fn max_related() -> usize {
+    1_024
+  }
+}
+
+/// Prints a related-diagnostic slice's length without walking it, so a shared DAG of slices cannot
+/// multiply inside [`fmt::Debug`].
+struct RelatedCount(usize);
+
+impl fmt::Debug for RelatedCount {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.0 == 1 {
+      f.write_str("[1 diagnostic]")
+    } else {
+      write!(f, "[{} diagnostics]", self.0)
+    }
   }
 }
 
 impl fmt::Debug for Diagnostic<'_> {
   /// Renders the message through its [`Display`](fmt::Display), since a `&dyn Display` has no
-  /// [`Debug`](fmt::Debug) of its own and the prose is the informative part.
+  /// [`Debug`](fmt::Debug) of its own and the prose is the informative part. Related diagnostics
+  /// are summarised by count without walking them.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Diagnostic")
       .field("code", &self.code)
@@ -233,7 +332,12 @@ impl fmt::Debug for Diagnostic<'_> {
       .field("primary_label", &self.primary_label)
       .field("labels", &self.labels)
       .field("path", &self.path)
-      .field("help", &self.help)
+      .field("notes", &self.notes)
+      .field("suggestions", &self.suggestions)
+      .field("related", &RelatedCount(self.related.len()))
+      .field("url", &self.url)
+      .field("unnecessary", &self.unnecessary)
+      .field("deprecated", &self.deprecated)
       .finish()
   }
 }

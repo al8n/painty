@@ -24,7 +24,7 @@
 //! the stack, and says how many did not fit rather than dropping them quietly.
 //!
 //! ```
-//! use painty::{Label, PathSegment, Source, Span, tokora::adapt};
+//! use painty::{Label, Note, PathSegment, Source, Span, tokora::adapt};
 //! # use core::fmt;
 //! # use tokora::{SimpleSpan, diagnostic::{Code, Diagnose, Location, Severity}};
 //! # struct Redefined;
@@ -48,12 +48,14 @@
 //!
 //! let mut labels = [Label::new(painty::Location::entire(0), ""); 4];
 //! let mut path: [PathSegment<'_>; 0] = [];
-//! let adapted = adapt(&error, &mut labels, &mut path);
+//! let mut notes = [Note::help(""); 1];
+//! let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
 //! assert!(adapted.is_complete());
 //!
 //! let diagnostic = adapted.diagnostic();
 //! assert_eq!(diagnostic.code(), "mylang::resolve::redefined");
 //! assert_eq!(diagnostic.labels().len(), 1);
+//! assert_eq!(diagnostic.notes(), &[Note::help("rename one of the two definitions")]);
 //!
 //! let source = Source::new("type Widget {\n  width: Int\n  width: Int\n}\n");
 //! let primary = source.resolve(diagnostic.primary().span().unwrap());
@@ -63,7 +65,7 @@
 
 use ::tokora::diagnostic::Diagnose;
 
-use crate::{Diagnostic, Label, Location, PathSegment, Severity, Span};
+use crate::{Diagnostic, Label, Location, Note, PathSegment, Severity, Span};
 
 impl From<::tokora::diagnostic::Severity> for Severity {
   /// # An unrecognised rung becomes an [`Error`](Severity::Error)
@@ -158,6 +160,7 @@ pub struct Adapted<'a> {
   diagnostic: Diagnostic<'a>,
   labels_dropped: bool,
   path_segments_dropped: bool,
+  notes_dropped: bool,
 }
 
 impl<'a> Adapted<'a> {
@@ -179,21 +182,28 @@ impl<'a> Adapted<'a> {
     self.path_segments_dropped
   }
 
+  /// Returns whether a note (including tokora's help line) did not fit in the buffer it was given.
+  #[inline]
+  pub const fn notes_dropped(&self) -> bool {
+    self.notes_dropped
+  }
+
   /// Returns whether the whole diagnostic reached the view.
   #[inline]
   pub const fn is_complete(&self) -> bool {
-    !self.labels_dropped && !self.path_segments_dropped
+    !self.labels_dropped && !self.path_segments_dropped && !self.notes_dropped
   }
 }
 
-/// Reads `diagnose` into a [`Diagnostic`], writing its labels and result path into `labels` and
-/// `path`.
+/// Reads `diagnose` into a [`Diagnostic`], writing its labels, result path and notes into `labels`,
+/// `path` and `notes`.
 ///
 /// # Sizing the buffers
 ///
 /// A diagnostic carries nought to five labels in practice, so a small array on the stack is the
-/// expected shape. Anything past the end of either buffer is dropped, and
-/// [`Adapted::is_complete`] says so. A caller with no labels to place passes `&mut []`.
+/// expected shape. Anything past the end of any buffer is dropped, and
+/// [`Adapted::is_complete`] says so. A caller with no labels, path segments or notes to place
+/// passes `&mut []`.
 ///
 /// # No number the caller supplies decides anything here
 ///
@@ -229,6 +239,7 @@ pub fn adapt<'a, 'buffer>(
   diagnose: &'a dyn Diagnose,
   labels: &'buffer mut [Label<'a>],
   path: &'buffer mut [PathSegment<'a>],
+  notes: &'buffer mut [Note<'a>],
 ) -> Adapted<'buffer>
 where
   'a: 'buffer,
@@ -240,6 +251,17 @@ where
   let (path, path_segments_dropped) = fill(path, |index| {
     diagnose.path_segment(index).map(PathSegment::from)
   });
+  let (notes, notes_dropped) = match diagnose.help() {
+    Some(text) => {
+      if let Some(slot) = notes.first_mut() {
+        *slot = Note::help(text);
+        (&notes[..1], false)
+      } else {
+        (&notes[..0], true)
+      }
+    }
+    None => (&notes[..0], false),
+  };
 
   let mut diagnostic = Diagnostic::new(
     diagnose.code().as_str(),
@@ -248,19 +270,18 @@ where
     diagnose.primary().into(),
   )
   .with_labels(labels)
-  .with_path(path);
+  .with_path(path)
+  .with_notes(notes);
 
   if let Some(text) = diagnose.primary_label() {
     diagnostic = diagnostic.with_primary_label(text);
-  }
-  if let Some(text) = diagnose.help() {
-    diagnostic = diagnostic.with_help(text);
   }
 
   Adapted {
     diagnostic,
     labels_dropped,
     path_segments_dropped,
+    notes_dropped,
   }
 }
 

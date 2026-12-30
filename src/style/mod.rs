@@ -48,6 +48,12 @@ pub enum Role {
   SourceText,
   /// The line saying what the reader can do about it.
   Help,
+  /// An informational note line, a link line, or an omitted-diagnostics marker.
+  Note,
+  /// Text inserted by a suggestion, and its `+` markers.
+  Insertion,
+  /// Text removed by a suggestion, and its `-` markers.
+  Deletion,
   /// The stable machine identifier, `mylang::schema::duplicate-field`.
   Code,
 }
@@ -242,6 +248,9 @@ pub struct Theme {
   line_number: Style,
   source_text: Style,
   help: Style,
+  note: Style,
+  insertion: Style,
+  deletion: Style,
   code: Style,
 }
 
@@ -269,6 +278,9 @@ impl Theme {
       line_number: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightBlack)),
       source_text: Style::plain(),
       help: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightGreen)),
+      note: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightCyan)),
+      insertion: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightGreen)),
+      deletion: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightRed)),
       code: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightBlack)),
     }
   }
@@ -288,6 +300,9 @@ impl Theme {
         .with_bold(),
       source_text: Style::plain().with_bold(),
       help: base.help.with_bold(),
+      note: base.note.with_bold(),
+      insertion: base.insertion.with_bold(),
+      deletion: base.deletion.with_bold(),
       code: Style::plain()
         .with_foreground(Color::Ansi16(Ansi16::BrightWhite))
         .with_bold(),
@@ -315,6 +330,9 @@ impl Theme {
       line_number: Style::plain(),
       source_text: Style::plain(),
       help: Style::plain(),
+      note: Style::plain(),
+      insertion: Style::plain(),
+      deletion: Style::plain(),
       code: Style::plain(),
     }
   }
@@ -332,6 +350,9 @@ impl Theme {
       Role::LineNumber => self.line_number = style,
       Role::SourceText => self.source_text = style,
       Role::Help => self.help = style,
+      Role::Note => self.note = style,
+      Role::Insertion => self.insertion = style,
+      Role::Deletion => self.deletion = style,
       Role::Code => self.code = style,
     }
     self
@@ -357,6 +378,9 @@ impl Palette for Theme {
       Role::LineNumber => self.line_number,
       Role::SourceText => self.source_text,
       Role::Help => self.help,
+      Role::Note => self.note,
+      Role::Insertion => self.insertion,
+      Role::Deletion => self.deletion,
       Role::Code => self.code,
     }
   }

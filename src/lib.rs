@@ -27,6 +27,10 @@ mod escape;
 mod input;
 #[cfg(all(feature = "std", any(feature = "terminal", feature = "html")))]
 mod io;
+#[cfg(any(feature = "terminal", feature = "html"))]
+mod link;
+#[cfg(any(feature = "terminal", feature = "html"))]
+mod related;
 
 #[cfg(feature = "html")]
 #[cfg_attr(docsrs, doc(cfg(feature = "html")))]
@@ -40,7 +44,10 @@ pub mod terminal;
 #[cfg_attr(docsrs, doc(cfg(feature = "tokora")))]
 pub mod tokora;
 
-pub use diagnostic::{Diagnostic, Label, Location, PathSegment, Severity, Span};
+pub use diagnostic::{
+  Applicability, Diagnostic, Edit, Label, Location, Note, NoteKind, PathSegment, Severity, Span,
+  Suggestion,
+};
 #[cfg(any(feature = "terminal", feature = "html"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
 pub use input::Input;

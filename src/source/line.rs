@@ -12,6 +12,7 @@ use crate::Span;
 /// diagnostic resolved through it would report a line number that disagrees with the editor the
 /// reader is looking at — silently, and only for the files nobody tests with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LineBreak {
   /// A line feed, `\n`.
   Lf,
