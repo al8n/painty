@@ -6,7 +6,7 @@ use crate::Severity;
 /// Written out rather than derived, so that adding a role to `Role` does not silently leave it
 /// untested — `Theme`'s own matches are exhaustive in-crate, so the compiler already forces a
 /// decision there, and this forces the decision to be exercised.
-const ROLES: [Role; 10] = [
+const ROLES: [Role; 13] = [
   Role::Severity(Severity::Error),
   Role::Severity(Severity::Warning),
   Role::Severity(Severity::Advice),
@@ -16,6 +16,9 @@ const ROLES: [Role; 10] = [
   Role::LineNumber,
   Role::SourceText,
   Role::Help,
+  Role::Note,
+  Role::Insertion,
+  Role::Deletion,
   Role::Code,
 ];
 

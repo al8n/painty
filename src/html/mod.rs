@@ -91,6 +91,14 @@
 //! | `painty-label` | a `<span>` | the phrase attached to a position |
 //! | `painty-elision` | a row | lines left out between two rows |
 //! | `painty-help` | a `<p>` | what the reader can do — [`Role::Help`] |
+//! | `painty-note` | a `<p>` | an informational note — [`Role::Note`] |
+//! | `painty-suggestion` | a `<section>` | one suggested code change |
+//! | `painty-insertion` | an `<ins>` | text inserted by a suggestion — [`Role::Insertion`] |
+//! | `painty-deletion` | a `<del>` | text removed by a suggestion — [`Role::Deletion`] |
+//! | `painty-related` | a related root `<div>` | a related diagnostic nested inside its parent |
+//! | `painty-omitted` | a `<p>` | marker when related diagnostics hit a depth or count ceiling |
+//! | `painty-unnecessary` | a root `<div>` | diagnostic tagged as unnecessary or unused |
+//! | `painty-deprecated` | a root `<div>` | diagnostic tagged as deprecated or obsolete |
 //!
 //! Three of them repay a sentence. `painty-gutter` and `painty-number` sit on the **same** element,
 //! because HTML has no bars for a gutter to be made of and the line-number cell is the whole of the
@@ -163,8 +171,9 @@ mod tests;
 use core::fmt;
 
 use crate::{
-  Diagnostic, Input, Line, Position, Role, Severity, Source, Span, elide,
+  Diagnostic, Input, Line, NoteKind, Position, Role, Severity, Source, Span, elide,
   escape::Escaped,
+  link, related,
   source::{Walk, clip, draws_on, ends_on},
 };
 
@@ -173,21 +182,31 @@ use crate::{
 /// One element per thing, one class per role, and every byte of the caller's text escaped on its
 /// way out. See [the module documentation](self) for the class vocabulary and for what this
 /// deliberately does not do.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Html {
   context_before: u64,
   context_after: u64,
+  related_depth: usize,
+}
+
+impl Default for Html {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl Html {
-  /// The renderer, with no extra context lines before or after marked regions.
+  /// The renderer, with no extra context lines before or after marked regions and the default
+  /// related-diagnostic depth ([`Diagnostic::max_related_depth`]).
   #[inline]
   #[must_use]
   pub const fn new() -> Self {
     Self {
       context_before: 0,
       context_after: 0,
+      related_depth: Diagnostic::max_related_depth(),
     }
   }
 
@@ -203,12 +222,24 @@ impl Html {
     self
   }
 
+  /// Sets how deep related diagnostics are drawn.
+  ///
+  /// Clamped to `0..=`[`Diagnostic::max_related_depth`] (default 8). `0` draws no related
+  /// diagnostics.
+  #[inline]
+  #[must_use]
+  pub const fn with_related_depth(mut self, depth: usize) -> Self {
+    let max = Diagnostic::max_related_depth();
+    self.related_depth = if depth > max { max } else { depth };
+    self
+  }
+
   /// Writes `diagnostic` against the caller's inputs.
   ///
   /// A location's `source` indexes `inputs`, exactly as it does for the terminal: out of range
   /// draws no block rather than a fabricated one, on the same terms as
   /// [`Location::entire`](crate::Location::entire). A diagnostic that names no drawable position
-  /// still renders — its header, its help and nothing between them.
+  /// still renders — its header, its notes and nothing between them.
   pub fn render(
     &self,
     diagnostic: &Diagnostic<'_>,
@@ -219,6 +250,7 @@ impl Html {
       out,
       context_before: self.context_before,
       context_after: self.context_after,
+      related_depth: self.related_depth,
     }
     .render(diagnostic, inputs)
   }
@@ -370,6 +402,9 @@ const fn class(role: Role) -> &'static str {
     Role::LineNumber => "painty-number",
     Role::SourceText => "painty-text",
     Role::Help => "painty-help",
+    Role::Note => "painty-note",
+    Role::Insertion => "painty-insertion",
+    Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
   }
 }
@@ -393,6 +428,7 @@ struct Page<'a> {
   out: &'a mut dyn fmt::Write,
   context_before: u64,
   context_after: u64,
+  related_depth: usize,
 }
 
 impl Page<'_> {
@@ -443,12 +479,49 @@ impl Page<'_> {
   /// two orderings below are opaque iterator types, and an opaque type's item is not covariant, so
   /// they have to be produced at one lifetime rather than shortened to one.
   fn render<'a>(&mut self, diagnostic: &Diagnostic<'a>, inputs: &[Input<'a>]) -> fmt::Result {
-    // The root element is opened before anything is written into it and closed after the help,
-    // which is what a terminal style has to spend two hooks and a `Drawn` flag to approximate.
-    self.open(
-      "div",
-      &["painty", class(Role::Severity(diagnostic.severity()))],
-    )?;
+    related::walk(diagnostic, self.related_depth, |event| match event {
+      related::Event::Enter(current, depth) => self.render_one(current, inputs, depth > 0),
+      related::Event::Omitted(_) => {
+        self.open("p", &["painty-omitted"])?;
+        self.markup("(more related diagnostics not shown)")?;
+        self.close("p")?;
+        self.markup("\n")
+      }
+      related::Event::Leave => {
+        self.close("div")?;
+        self.markup("\n")
+      }
+    })
+  }
+
+  /// Opens one diagnostic's root element and draws its header, blocks, notes and suggestions.
+  ///
+  /// The closing `</div>` is written by the caller after any related diagnostics nested inside it.
+  fn render_one<'a>(
+    &mut self,
+    diagnostic: &Diagnostic<'a>,
+    inputs: &[Input<'a>],
+    is_related: bool,
+  ) -> fmt::Result {
+    let mut classes = [""; 5];
+    let mut count = 0;
+    classes[count] = "painty";
+    count += 1;
+    classes[count] = class(Role::Severity(diagnostic.severity()));
+    count += 1;
+    if diagnostic.is_unnecessary() {
+      classes[count] = "painty-unnecessary";
+      count += 1;
+    }
+    if diagnostic.is_deprecated() {
+      classes[count] = "painty-deprecated";
+      count += 1;
+    }
+    if is_related {
+      classes[count] = "painty-related";
+      count += 1;
+    }
+    self.open("div", &classes[..count])?;
     self.markup("\n")?;
     self.header(diagnostic)?;
 
@@ -462,15 +535,27 @@ impl Page<'_> {
       )?;
     }
 
-    if let Some(help) = diagnostic.help() {
-      self.open("p", &[class(Role::Help)])?;
-      self.text(help)?;
+    for note in diagnostic.notes() {
+      let role = match note.kind() {
+        NoteKind::Help => Role::Help,
+        NoteKind::Note => Role::Note,
+      };
+      self.open("p", &[class(role)])?;
+      self.text(note.text())?;
       self.close("p")?;
       self.markup("\n")?;
     }
 
-    self.close("div")?;
-    self.markup("\n")
+    for suggestion in diagnostic.suggestions() {
+      self.open("section", &["painty-suggestion"])?;
+      self.open("p", &[class(Role::Help)])?;
+      self.text(suggestion.message())?;
+      self.close("p")?;
+      self.close("section")?;
+      self.markup("\n")?;
+    }
+
+    Ok(())
   }
 
   /// The severity, the code and the message.
@@ -480,9 +565,19 @@ impl Page<'_> {
     // painty's own word for the rung, not the caller's.
     self.markup(diagnostic.severity().as_str())?;
     self.close("span")?;
-    self.open("span", &[class(Role::Code)])?;
-    self.text(diagnostic.code())?;
-    self.close("span")?;
+    if let Some(url) = diagnostic.url().filter(|url| link::is_allowed(url)) {
+      self.markup("<a class=\"")?;
+      self.markup(class(Role::Code))?;
+      self.markup("\" href=\"")?;
+      self.text(url)?;
+      self.markup("\" rel=\"noopener noreferrer\">")?;
+      self.text(diagnostic.code())?;
+      self.close("a")?;
+    } else {
+      self.open("span", &[class(Role::Code)])?;
+      self.text(diagnostic.code())?;
+      self.close("span")?;
+    }
     self.open("span", &["painty-message"])?;
     self.display(diagnostic.message())?;
     self.close("span")?;

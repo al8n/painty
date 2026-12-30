@@ -2,10 +2,7 @@
 <style>
 text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace;font-size:13px}
 .painty-error{fill:#ff0000;font-weight:bold}
-.painty-warning{fill:#ffff00;font-weight:bold}
-.painty-advice{fill:#00ffff;font-weight:bold}
 .painty-primary{fill:#ff0000}
-.painty-secondary{fill:#0000ff}
 .painty-gutter{fill:#808080}
 .painty-number{fill:#808080}
 .painty-help{fill:#00ff00}

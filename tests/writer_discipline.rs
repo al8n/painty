@@ -58,126 +58,10 @@ use painty::{
   terminal::{ColorCapability, Input, Scratch, Terminal},
 };
 
-/// Bytes this thread has asked the allocator for.
-///
-/// Thread-local rather than a single counter, because the harness runs tests in parallel and a
-/// shared one would be measuring every other test at the same time. `const`-initialised so reading
-/// it cannot itself allocate and re-enter the allocator. `realloc` is counted as well as `alloc`,
-/// since a `String` reaching its size mostly does it by growing.
-struct Counting;
+#[path = "common/allocator.rs"]
+mod allocator;
 
-thread_local! {
-  static ALLOCATED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-  static ALLOC_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-  /// Refuse any single allocation strictly larger than this, on this thread only.
-  ///
-  /// `usize::MAX` is off, which is why it is a ceiling rather than a flag: the two tests that use
-  /// it want different thresholds, one to make an allocation fail and one to assert that none is
-  /// attempted above a published number.
-  ///
-  /// # Why a real allocator and not a wrapper type
-  ///
-  /// The fault being planted is "the allocator said no", and everything downstream of that —
-  /// whether `try_reserve_exact` reports it, whether the sticky flag survives it, whether the
-  /// process is still alive afterwards — is a property of the real allocation path. A sink that
-  /// pretended to fail would exercise the reporting and not the path, and the path is the finding.
-  ///
-  /// Thread-local, because the harness runs tests in parallel and a process-wide switch would fail
-  /// allocations belonging to whatever else was running.
-  static DENY_ABOVE: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
-  /// Refuse ONLY the 1-based `DENY_NTH`-th allocation request on this thread (`0` = disabled),
-  /// serving every request before and after it.
-  static DENY_NTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-  static DENY_NTH_SEEN: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
-fn allocated() -> usize {
-  ALLOCATED.with(core::cell::Cell::get)
-}
-
-fn alloc_count() -> usize {
-  ALLOC_COUNT.with(core::cell::Cell::get)
-}
-
-/// Runs `body` with allocations over `bytes` refused on this thread.
-///
-/// The switch is turned off before `body`'s value is inspected, so an assertion that fails inside
-/// the caller can still allocate its own panic message.
-fn denying_above<T>(bytes: usize, body: impl FnOnce() -> T) -> T {
-  DENY_ABOVE.with(|deny| deny.set(bytes));
-  let outcome = body();
-  DENY_ABOVE.with(|deny| deny.set(usize::MAX));
-  outcome
-}
-
-/// Runs `body` refusing ONLY the 1-based `nth` allocation request on this thread, while serving
-/// all other allocations (including `String` growth for `Display::to_string()`).
-fn denying_nth<T>(nth: usize, body: impl FnOnce() -> T) -> T {
-  DENY_NTH_SEEN.with(|seen| seen.set(0));
-  DENY_NTH.with(|target| target.set(nth));
-  let outcome = body();
-  DENY_NTH.with(|target| target.set(0));
-  DENY_NTH_SEEN.with(|seen| seen.set(0));
-  outcome
-}
-
-fn denied(size: usize) -> bool {
-  let by_size = DENY_ABOVE
-    .try_with(|deny| size > deny.get())
-    .unwrap_or(false);
-  if by_size {
-    return true;
-  }
-  DENY_NTH
-    .try_with(|target| {
-      let nth = target.get();
-      if nth == 0 {
-        return false;
-      }
-      DENY_NTH_SEEN
-        .try_with(|seen| {
-          let next = seen.get().saturating_add(1);
-          seen.set(next);
-          next == nth
-        })
-        .unwrap_or(false)
-    })
-    .unwrap_or(false)
-}
-
-unsafe impl core::alloc::GlobalAlloc for Counting {
-  unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-    if denied(layout.size()) {
-      return core::ptr::null_mut();
-    }
-    let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get() + layout.size()));
-    let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
-    unsafe { core::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
-  }
-
-  unsafe fn dealloc(&self, pointer: *mut u8, layout: core::alloc::Layout) {
-    unsafe { core::alloc::GlobalAlloc::dealloc(&std::alloc::System, pointer, layout) }
-  }
-
-  unsafe fn realloc(
-    &self,
-    pointer: *mut u8,
-    layout: core::alloc::Layout,
-    new_size: usize,
-  ) -> *mut u8 {
-    // Null leaves the original block untouched, which is what `realloc` is specified to do on
-    // failure and what `RawVec` relies on to keep the string it could not grow.
-    if denied(new_size) {
-      return core::ptr::null_mut();
-    }
-    let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get() + new_size));
-    let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
-    unsafe { core::alloc::GlobalAlloc::realloc(&std::alloc::System, pointer, layout, new_size) }
-  }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
+use allocator::{alloc_count, allocated, denying_above, denying_nth};
 
 /// Accepts everything and keeps only the count.
 ///
@@ -1148,6 +1032,7 @@ mod the_size_contract {
     let long = "x".repeat(100_000);
     let message = format!("message {long}");
     let source = "fn main() {}\n";
+    let notes = [painty::Note::help(&long)];
     let diagnostic = Diagnostic::new(
       "mylang::test::rule",
       Severity::Error,
@@ -1155,7 +1040,7 @@ mod the_size_contract {
       Location::new(0, Span::new(0, 2)),
     )
     .with_primary_label(&long)
-    .with_help(&long);
+    .with_notes(&notes);
 
     let mut out = String::new();
     Terminal::plain()
@@ -1349,6 +1234,7 @@ fn reusing_scratch_allocates_zero_bytes() {
     Label::new(Location::new(1, Span::new(0, 14)), "second file"),
     Label::new(Location::new(1, Span::new(4, 7)), "second line"),
   ];
+  let notes_big = [painty::Note::help("split the block")];
   let big = Diagnostic::new(
     "mylang::scratch::big",
     Severity::Error,
@@ -1357,7 +1243,7 @@ fn reusing_scratch_allocates_zero_bytes() {
   )
   .with_primary_label("outer bracket")
   .with_labels(&labels)
-  .with_help("split the block");
+  .with_notes(&notes_big);
 
   let small_message = "short error";
   let small = Diagnostic::new(
@@ -1448,6 +1334,7 @@ fn refusing_allocation_returns_fmt_error_without_aborting_or_leaving_style_open(
     labels.push(Label::new(Location::new(1, span), "other"));
   }
   let message = "many labels under memory pressure";
+  let notes = [painty::Note::help("free some memory")];
   let diagnostic = Diagnostic::new(
     "mylang::oom",
     Severity::Error,
@@ -1456,7 +1343,7 @@ fn refusing_allocation_returns_fmt_error_without_aborting_or_leaving_style_open(
   )
   .with_primary_label("primary")
   .with_labels(&labels)
-  .with_help("free some memory");
+  .with_notes(&notes);
   let inputs = [
     Input::new(src_first).with_origin("first.txt"),
     Input::new(src_second).with_origin("second.txt"),
@@ -1625,6 +1512,7 @@ fn render_with_matches_render_across_all_styles_and_varied_diagnostics() {
     Label::new(Location::new(0, Span::new(14, 38)), "inner"),
     Label::new(Location::new(1, Span::new(200, 206)), "far"),
   ];
+  let notes3 = [painty::Note::help("fix both")];
   let diagnostics = [
     Diagnostic::new("d::1", Severity::Advice, &msg1, Location::entire(0)),
     Diagnostic::new(
@@ -1642,7 +1530,7 @@ fn render_with_matches_render_across_all_styles_and_varied_diagnostics() {
     )
     .with_primary_label("outer")
     .with_labels(&labels3)
-    .with_help("fix both"),
+    .with_notes(&notes3),
   ];
 
   let base = Terminal::with_palette(Theme::new())
@@ -1714,6 +1602,7 @@ fn terminal_display_draws_headline_help_and_oom_notice_without_panicking() {
     Label::new(Location::new(1, Span::new(0, 8)), "second file"),
   ];
   let message = "type mismatch in diagnostic";
+  let notes = [painty::Note::help("check the types")];
   let diagnostic = Diagnostic::new(
     "mylang::display_oom",
     Severity::Error,
@@ -1722,7 +1611,7 @@ fn terminal_display_draws_headline_help_and_oom_notice_without_panicking() {
   )
   .with_primary_label("primary span")
   .with_labels(&labels)
-  .with_help("check the types");
+  .with_notes(&notes);
   let inputs = [
     Input::new(src_first).with_origin("first.rs"),
     Input::new(Source::new(second)).with_origin("second.rs"),

@@ -19,7 +19,7 @@ fn line_index_buf_works_under_alloc_or_std() {
 #[cfg(feature = "terminal")]
 mod terminal_doors {
   use painty::{
-    Diagnostic, Input, Label, Location, Severity, Source, Span, Theme,
+    Diagnostic, Input, Label, Location, Note, Severity, Source, Span, Theme,
     terminal::{ColorCapability, Terminal},
   };
 
@@ -28,6 +28,7 @@ mod terminal_doors {
     let text = "fn demo() {\n  let x = 1;\n}\n";
     let message = "type mismatch";
     let labels = [Label::new(Location::new(0, Span::new(14, 19)), "here")];
+    let notes = [Note::help("quote the literal")];
     let diagnostic = Diagnostic::new(
       "test::display",
       Severity::Error,
@@ -36,7 +37,7 @@ mod terminal_doors {
     )
     .with_primary_label("expected `&str`")
     .with_labels(&labels)
-    .with_help("quote the literal");
+    .with_notes(&notes);
     let inputs = [Input::new(Source::new(text)).with_origin("demo.rs")];
 
     let base = Terminal::with_palette(Theme::new()).with_capability(ColorCapability::TrueColor);

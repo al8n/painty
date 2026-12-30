@@ -59,6 +59,8 @@ fn error_entry(error: &DuplicateField, source: Source<'_>) -> String {
       match segment {
         PathSegment::Field(name) => out.push_str(&json_string(name)),
         PathSegment::Index(at) => out.push_str(&at.to_string()),
+        // `PathSegment` is `#[non_exhaustive]`, so a consumer outside the crate carries this arm.
+        _ => out.push_str(&json_string(&segment.to_string())),
       }
     }
     out.push(']');

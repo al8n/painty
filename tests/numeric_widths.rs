@@ -98,8 +98,8 @@
 //! increment would instead hand back a number indistinguishable from a real one.
 
 use painty::{
-  Ansi16, Color, Line, LineBreak, LineIndex, LineIndexError, Location, PathSegment, Position,
-  Region, RegionLine, Source, Span,
+  Ansi16, Color, Diagnostic, Edit, Line, LineBreak, LineIndex, LineIndexError, Location,
+  PathSegment, Position, Region, RegionLine, Source, Span,
 };
 use syn::{
   Item, Type, Visibility,
@@ -113,11 +113,13 @@ use syn::{
 /// [`the_file_list_is_the_whole_crate`] walks `src/` and checks it. `src/tokora.rs` is here whether
 /// or not its feature is on: `include_str!` reads the disk, not the build, which is what keeps the
 /// adapter under the same censuses as everything else.
-const CRATE: [(&str, &str); 29] = [
+const CRATE: [(&str, &str); 33] = [
   ("src/lib.rs", include_str!("../src/lib.rs")),
   ("src/elide/mod.rs", include_str!("../src/elide/mod.rs")),
   ("src/input.rs", include_str!("../src/input.rs")),
   ("src/io.rs", include_str!("../src/io.rs")),
+  ("src/link.rs", include_str!("../src/link.rs")),
+  ("src/related.rs", include_str!("../src/related.rs")),
   ("src/html/mod.rs", include_str!("../src/html/mod.rs")),
   ("src/escape/mod.rs", include_str!("../src/escape/mod.rs")),
   (
@@ -127,6 +129,10 @@ const CRATE: [(&str, &str); 29] = [
   (
     "src/diagnostic/location.rs",
     include_str!("../src/diagnostic/location.rs"),
+  ),
+  (
+    "src/diagnostic/note.rs",
+    include_str!("../src/diagnostic/note.rs"),
   ),
   (
     "src/diagnostic/path.rs",
@@ -139,6 +145,10 @@ const CRATE: [(&str, &str); 29] = [
   (
     "src/diagnostic/span.rs",
     include_str!("../src/diagnostic/span.rs"),
+  ),
+  (
+    "src/diagnostic/suggestion.rs",
+    include_str!("../src/diagnostic/suggestion.rs"),
   ),
   ("src/source/mod.rs", include_str!("../src/source/mod.rs")),
   (
@@ -224,11 +234,14 @@ const INTEGERS: [&str; 12] = [
 /// A member rather than a line of text. Keyed on text, two identical `source: u32,` fields would
 /// both match one entry and the second would never be reported; keyed on the member, they cannot
 /// collide, and the count below makes each entry single-use in both directions.
-const LICENSED_U32: [(&str, &str); 13] = [
+const LICENSED_U32: [(&str, &str); 16] = [
   ("src/diagnostic/location.rs", "Location::source"),
   ("src/diagnostic/location.rs", "Location::source()"),
   ("src/diagnostic/location.rs", "Location::new()"),
   ("src/diagnostic/location.rs", "Location::entire()"),
+  ("src/diagnostic/suggestion.rs", "Edit::source"),
+  ("src/diagnostic/suggestion.rs", "Edit::new()"),
+  ("src/diagnostic/suggestion.rs", "Edit::source()"),
   ("src/source/index.rs", "check_text_len()"),
   ("src/source/index.rs", "LineIndex::starts"),
   ("src/source/index.rs", "LineIndex::text_len"),
@@ -791,6 +804,11 @@ fn pin<'a>(_witness: &'a ()) {
   let _: fn(ForeignKey, Span) -> Location = Location::new;
   let _: fn(ForeignKey) -> Location = Location::entire;
   let _: fn(&Location) -> ForeignKey = Location::source;
+  let _: fn(ForeignKey, Span, &'a str) -> Edit<'a> = Edit::new;
+  let _: fn(&Edit<'a>) -> ForeignKey = Edit::source;
+
+  let _: fn() -> Count = Diagnostic::max_related_depth;
+  let _: fn() -> Count = Diagnostic::max_related;
 
   let _: fn(Count, Count) -> Span = Span::new;
   let _: fn(Count) -> Span = Span::empty;
@@ -831,6 +849,7 @@ fn pin<'a>(_witness: &'a ()) {
     let _: fn(Terminal<Theme>, Ordinal) -> Terminal<Theme> = Terminal::<Theme>::with_width;
     let _: fn(Terminal<Theme>, Ordinal, Ordinal) -> Terminal<Theme> =
       Terminal::<Theme>::with_context_lines;
+    let _: fn(Terminal<Theme>, Count) -> Terminal<Theme> = Terminal::<Theme>::with_related_depth;
     // The ceiling on a drawn row is a distance across that same geometry, so it is rule 1 for the
     // same reason the tab width is — and it is the one number the output-size contract rests on.
     let _: fn() -> Ordinal = Terminal::<Theme>::max_rendered_width;
@@ -851,6 +870,7 @@ fn pin<'a>(_witness: &'a ()) {
   {
     use painty::html::Html;
     let _: fn(Html, Ordinal, Ordinal) -> Html = Html::with_context_lines;
+    let _: fn(Html, Count) -> Html = Html::with_related_depth;
   }
 
   // `painty::tokora::Adapted` has no numeric member. It had two — exact overflow counts — and

@@ -76,6 +76,9 @@
 //! | `painty-text` | the source itself | [`Role::SourceText`] |
 //! | `painty-primary`, `painty-secondary` | a marker, a connector, a label | [`Role::PrimaryLabel`], [`Role::SecondaryLabel`] |
 //! | `painty-help` | what the reader can do | [`Role::Help`] |
+//! | `painty-note` | an informational note, link line, or omitted marker | [`Role::Note`] |
+//! | `painty-insertion` | inserted text and `+` markers | [`Role::Insertion`] |
+//! | `painty-deletion` | removed text and `-` markers | [`Role::Deletion`] |
 //!
 //! # Two passes, because an SVG declares its size in its first element
 //!
@@ -175,20 +178,36 @@ const fn class(role: Role) -> &'static str {
     Role::LineNumber => "painty-number",
     Role::SourceText => "painty-text",
     Role::Help => "painty-help",
+    Role::Note => "painty-note",
+    Role::Insertion => "painty-insertion",
+    Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
   }
 }
 
-/// Every role the stylesheet is written for.
-///
-/// A list rather than something derived, because there is nothing to derive it from: a `match` is
-/// total over a type and cannot be iterated, so [`class`] cannot produce this and this cannot
-/// prove [`class`] total. The two directions are covered by two different things and it is worth
-/// being exact about which: a role ADDED to [`Role`] fails to compile in [`class`], and a role
-/// added to [`class`] but left out of here reaches the document with no rule — which
-/// `every_class_the_document_uses_is_one_the_stylesheet_knows` reads off the finished document
-/// rather than off this array.
-const ROLES: [Role; 10] = [
+/// Bitmask position for one [`Role`], used by [`Extent`] so the stylesheet emits rules only for
+/// roles the image actually uses.
+const fn role_bit(role: Role) -> u64 {
+  let index = match role {
+    Role::Severity(Severity::Error) => 0,
+    Role::Severity(Severity::Warning) => 1,
+    Role::Severity(Severity::Advice) => 2,
+    Role::PrimaryLabel => 3,
+    Role::SecondaryLabel => 4,
+    Role::Gutter => 5,
+    Role::LineNumber => 6,
+    Role::SourceText => 7,
+    Role::Help => 8,
+    Role::Note => 9,
+    Role::Insertion => 10,
+    Role::Deletion => 11,
+    Role::Code => 12,
+  };
+  1u64 << index
+}
+
+/// Every role the stylesheet may write a rule for, in output order.
+const ROLES: [Role; 13] = [
   Role::Severity(Severity::Error),
   Role::Severity(Severity::Warning),
   Role::Severity(Severity::Advice),
@@ -198,6 +217,9 @@ const ROLES: [Role; 10] = [
   Role::LineNumber,
   Role::SourceText,
   Role::Help,
+  Role::Note,
+  Role::Insertion,
+  Role::Deletion,
   Role::Code,
 ];
 
@@ -262,6 +284,8 @@ pub(super) struct Extent {
   column: u64,
   widest: u64,
   rows: u64,
+  role: Option<Role>,
+  used_roles: u64,
 }
 
 impl Extent {
@@ -270,21 +294,23 @@ impl Extent {
       column: 0,
       widest: 0,
       rows: 0,
+      role: None,
+      used_roles: 0,
     }
   }
 
-  /// The widest row and how many rows there are, counting a last row the render did not end with a
-  /// break.
-  pub(super) const fn finish(self) -> (u64, u64) {
+  /// The widest row, how many rows there are (counting a last row the render did not end with a
+  /// break), and the bitmask of roles that actually emitted at least one unit.
+  pub(super) const fn finish(self) -> (u64, u64, u64) {
     if self.column == 0 {
-      return (self.widest, self.rows);
+      return (self.widest, self.rows, self.used_roles);
     }
     let widest = if self.column > self.widest {
       self.column
     } else {
       self.widest
     };
-    (widest, self.rows.saturating_add(1))
+    (widest, self.rows.saturating_add(1), self.used_roles)
   }
 
   const fn break_row(&mut self) {
@@ -313,15 +339,20 @@ impl fmt::Write for Extent {
 }
 
 impl Surface for Extent {
-  fn open(&mut self, _role: Role, _style: Style) -> fmt::Result {
+  fn open(&mut self, role: Role, _style: Style) -> fmt::Result {
+    self.role = Some(role);
     Ok(())
   }
 
   fn close(&mut self, _role: Role, _style: Style) -> fmt::Result {
+    self.role = None;
     Ok(())
   }
 
   fn advance(&mut self, _text: &str, cells: u64) -> fmt::Result {
+    if let Some(role) = self.role {
+      self.used_roles |= role_bit(role);
+    }
     self.column = self.column.saturating_add(cells);
     Ok(())
   }
@@ -746,12 +777,12 @@ impl<'a> Captured<'a> {
     }
   }
 
-  /// Resolves the capture against `formatted`, preferring any sticky refusal over `Display`'s
-  /// return value so a `Display` that ignores write errors cannot slip past the ceiling or OOM.
-  pub(super) fn finish(
-    self,
+  /// Checks one formatted message against `formatted`, preferring any sticky refusal over
+  /// `Display`'s return value, and returns the end byte offset of the captured text so far.
+  pub(super) fn check_step(
+    &mut self,
     formatted: fmt::Result,
-  ) -> Result<&'a str, super::render::RenderError> {
+  ) -> Result<usize, super::render::RenderError> {
     match self.refused {
       Some(CaptureError::TooLong) => {
         self.text.clear();
@@ -766,9 +797,14 @@ impl<'a> Captured<'a> {
           self.text.clear();
           return Err(super::render::RenderError::Format);
         }
-        Ok(self.text.as_str())
+        Ok(self.text.len())
       }
     }
+  }
+
+  /// Finishes the capture and hands back the concatenated captured messages.
+  pub(super) fn into_str(self) -> &'a str {
+    self.text.as_str()
   }
 
   /// What was captured, or the sticky refusal reason, for unit tests inspecting `Captured`.
@@ -856,6 +892,7 @@ pub(super) fn open_document(
   out: &mut impl fmt::Write,
   cells: u64,
   rows: u64,
+  used_roles: u64,
   palette: &dyn Palette,
 ) -> fmt::Result {
   let width = cells.saturating_mul(ADVANCE).saturating_add(PAD * 2);
@@ -868,7 +905,9 @@ pub(super) fn open_document(
     "<style>\ntext{{font-family:{FONT_STACK};font-size:{FONT_SIZE}px}}\n"
   ))?;
   for role in ROLES {
-    rule(out, role, palette.style(role))?;
+    if used_roles & role_bit(role) != 0 {
+      rule(out, role, palette.style(role))?;
+    }
   }
   out.write_str("</style>\n")
 }
