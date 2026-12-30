@@ -1,4 +1,4 @@
-use super::{CONTEXT, shown_between};
+use super::{Between, CONTEXT, between, context_after, context_before, shown_between};
 
 /// Every clause of the rule, over a grid, against an independent statement of it.
 ///
@@ -88,5 +88,80 @@ fn a_degenerate_pair_draws_nothing_between_and_does_not_wrap() {
       }
       assert_eq!(shown_between(previous, 0, opens_a_bracket), previous);
     }
+  }
+}
+
+#[test]
+fn context_before_and_after_clamp_and_saturate() {
+  assert_eq!(context_before(1, 0), 1);
+  assert_eq!(context_before(1, 5), 1);
+  assert_eq!(context_before(5, 0), 5);
+  assert_eq!(context_before(5, 3), 2);
+  assert_eq!(context_before(5, 5), 1);
+  assert_eq!(context_before(5, u64::MAX), 1);
+  assert_eq!(context_before(0, 0), 1);
+
+  assert_eq!(context_after(1, 0), 1);
+  assert_eq!(context_after(5, 3), 8);
+  assert_eq!(context_after(u64::MAX - 2, 10), u64::MAX);
+  assert_eq!(context_after(u64::MAX, u64::MAX), u64::MAX);
+}
+
+#[test]
+fn between_with_context_collapses_zero_and_one_line_gaps_and_saturates() {
+  for previous in 1..=4u64 {
+    for gap in 1..=14u64 {
+      let next = previous + gap;
+      for opens_a_bracket in [false, true] {
+        for before in 0..=4u64 {
+          for after in 0..=4u64 {
+            let got = between(previous, next, opens_a_bracket, before, after);
+            let after_count = if opens_a_bracket {
+              CONTEXT.max(after)
+            } else {
+              after
+            };
+            let after_prev = previous.saturating_add(after_count).min(next - 1);
+            let before_next = next.saturating_sub(before).max(previous + 1);
+            let expected = if before_next <= after_prev.saturating_add(2) {
+              Between::All
+            } else {
+              Between::Gap {
+                after_previous: after_prev,
+                before_next,
+              }
+            };
+            assert_eq!(
+              got, expected,
+              "between({previous}, {next}, {opens_a_bracket}, {before}, {after})"
+            );
+            if let Between::Gap {
+              after_previous,
+              before_next,
+            } = got
+            {
+              assert!(after_previous >= previous && after_previous < before_next);
+              assert!(before_next <= next);
+              assert!(
+                before_next - after_previous > 2,
+                "gap stood over fewer than two lines"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Degenerate and saturating boundaries never panic or wrap.
+  for opens in [false, true] {
+    assert_eq!(between(5, 5, opens, 2, 2), Between::All);
+    assert_eq!(between(5, 3, opens, 2, 2), Between::All);
+    assert_eq!(between(1, 0, opens, 2, 2), Between::All);
+    assert_eq!(
+      between(1, u64::MAX, opens, u64::MAX, u64::MAX),
+      Between::All
+    );
+    assert_eq!(between(u64::MAX - 5, u64::MAX, opens, 2, 2), Between::All);
   }
 }
