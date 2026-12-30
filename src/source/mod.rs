@@ -872,7 +872,7 @@ impl<'a> Walk<'a> {
   ///
   /// `offset` is expected already clamped by [`Source::clamped`](Source::clamped); it is walked to
   /// as given, which is total for any offset inside the text.
-  #[cfg(feature = "html")]
+  #[cfg(any(feature = "terminal", feature = "html"))]
   pub(crate) fn opens_on(&mut self, offset: usize) -> Line<'a> {
     if let Some(index) = self.source.index {
       let slot = self.source.slot_for(index, offset);

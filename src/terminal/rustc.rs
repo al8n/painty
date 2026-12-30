@@ -42,7 +42,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits},
 };
 use crate::{Diagnostic, Role};
@@ -152,12 +152,26 @@ impl Presentation for Rustc {
     paint.newline()
   }
 
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.pad(gutter - digits(number))?;
     paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, "|")?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, "|")?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The plan's columns and one blank, whatever is turning on the row: an opening is either the

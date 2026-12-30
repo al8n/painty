@@ -723,21 +723,8 @@ impl<'a> LineCells<'a> {
     start_column: u64,
   ) -> fmt::Result {
     let text = self.range(byte_start, byte_end);
-    let mut picture = [0; 4];
     for unit in Units::from_column(text, self.tab_width, start_column) {
-      let cluster = &text[unit.start..unit.end];
-      if cluster == "\t" {
-        for _ in 0..unit.cells {
-          out.advance(" ", 1)?;
-        }
-      } else if holds_a_control(cluster) {
-        for character in cluster.chars() {
-          let stand_in = control_picture(character).unwrap_or(character);
-          out.advance(stand_in.encode_utf8(&mut picture), 1)?;
-        }
-      } else {
-        out.advance(cluster, unit.cells)?;
-      }
+      write_unit(out, &text[unit.start..unit.end], unit.cells)?;
     }
     Ok(())
   }
@@ -1335,6 +1322,51 @@ fn extend_right(safe: &str, from: usize, tab_width: u64, start_column: u64, limi
 /// **Asserted rather than defended.** A branch here for a tab would be a branch no plant can kill;
 /// `no_row_of_a_render_carries_a_tab` is what says the precondition holds, over every style and
 /// every case in the corpus.
+/// One measured grapheme cluster from [`units_from`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExpandedUnit<'a> {
+  pub(super) start: usize,
+  pub(super) end: usize,
+  pub(super) cluster: &'a str,
+  pub(super) column: u64,
+  pub(super) cells: u64,
+}
+
+/// Walks the grapheme clusters of `text` starting at 1-based `start_column`, measuring tabs against
+/// `tab_width` and control characters at one cell each.
+pub(super) fn units_from(
+  text: &str,
+  tab_width: u64,
+  start_column: u64,
+) -> impl Iterator<Item = ExpandedUnit<'_>> {
+  Units::from_column(text, tab_width, start_column).map(move |unit| ExpandedUnit {
+    start: unit.start,
+    end: unit.end,
+    cluster: &text[unit.start..unit.end],
+    column: unit.column,
+    cells: unit.cells,
+  })
+}
+
+/// Writes one measured grapheme cluster onto `out`, expanding tabs and substituting control
+/// characters with visible stand-ins.
+pub(super) fn write_unit(out: &mut impl Advances, cluster: &str, cells: u64) -> fmt::Result {
+  let mut picture = [0; 4];
+  if cluster == "\t" {
+    for _ in 0..cells {
+      out.advance(" ", 1)?;
+    }
+  } else if holds_a_control(cluster) {
+    for character in cluster.chars() {
+      let stand_in = control_picture(character).unwrap_or(character);
+      out.advance(stand_in.encode_utf8(&mut picture), 1)?;
+    }
+  } else {
+    out.advance(cluster, cells)?;
+  }
+  Ok(())
+}
+
 pub(super) fn measured(text: &str) -> impl Iterator<Item = (&str, u64)> {
   Units::new(text, 1).map(move |unit| (&text[unit.start..unit.end], unit.cells))
 }

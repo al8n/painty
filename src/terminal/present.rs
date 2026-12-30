@@ -501,6 +501,17 @@ impl<'m> Frame<'m> {
   }
 }
 
+/// Which wall stands beside a row's line number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wall {
+  /// Ordinary source row (diagnostic excerpt, context line, or Form A / B suggestion row).
+  Source,
+  /// Form C removed suggestion row (`-` in [`Role::Deletion`]).
+  Removed,
+  /// Form C added suggestion row (`+` in [`Role::Insertion`]).
+  Added,
+}
+
 /// How one style draws what the plan worked out.
 ///
 /// Object-safe on purpose. The renderer holds a `&'static dyn Presentation`, so the choice is a
@@ -568,7 +579,17 @@ pub(super) trait Presentation: fmt::Debug + Sync + RefUnwindSafe {
   /// styles differ in the field by one cell of inset and by which character the wall is.
   ///
   /// **Diverges:** `NN | ` against ` NN │ `.
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result;
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result;
+
+  /// Writes the gutter prefix of a suggestion marker row (Forms A and B), leaving the cursor at
+  /// column 1 of the source text.
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result;
 
   /// Everything between the line-number field and a source row's own text.
   ///

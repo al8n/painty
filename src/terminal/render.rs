@@ -13,15 +13,15 @@ use super::{
   codespan::Codespan,
   miette::Miette,
   paint::{Ansi, Indented, Painter, Surface},
-  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Standing},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Standing, Wall},
   rustc::Rustc,
-  width::{Budget, Focus, Mark},
+  width::{Budget, Focus, Mark, Row, units_from, write_unit},
 };
 #[cfg(test)]
 use crate::RegionLine;
 use crate::{
   Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide, link,
-  related, source::Walk,
+  related, source::Walk, suggest,
 };
 
 /// Lifetime-free description of one resolved [`Line`], reconstructed in O(1) against its
@@ -1508,6 +1508,7 @@ impl<P: Palette> Terminal<P> {
       marks,
       connectors,
       margin,
+      suggest_marks,
       ..
     } = plan;
 
@@ -1554,7 +1555,7 @@ impl<P: Palette> Terminal<P> {
             .map(|glyph| Standing::new(glyph, connector.role, part))
         });
 
-        style.line_field(&mut paint, gutter, number)?;
+        style.line_field(&mut paint, gutter, number, Wall::Source)?;
         style.margin(&mut paint, Frame::new(gutter, block.depth, margin))?;
         paint.styled_with(Role::SourceText, |shown| {
           if row.left_elided {
@@ -1605,7 +1606,7 @@ impl<P: Palette> Terminal<P> {
       style.close_block(&mut paint, gutter)?;
     }
 
-    let drawn = if diag_blocks.is_empty() {
+    let mut drawn = if diag_blocks.is_empty() {
       Drawn::Nothing
     } else {
       Drawn::Blocks
@@ -1642,11 +1643,438 @@ impl<P: Palette> Terminal<P> {
       if footer == FooterContext::AfterBlock {
         footer = FooterContext::AfterNoteInFrame;
       }
+
+      let edits = suggestion.edits();
+      if !suggest::has_drawable_blocks(edits, inputs) {
+        continue;
+      }
+
+      let mut emitter = SuggestionEmitter {
+        style,
+        gutter,
+        measure,
+        marks: suggest_marks,
+      };
+
+      let mut after = None;
+      while let Some((first_idx, source_idx)) = suggest::next_input(edits, after) {
+        after = Some(first_idx);
+        let input = inputs[source_idx];
+        let source = input.source();
+        if !suggest::input_has_rows(edits, source_idx, source) {
+          continue;
+        }
+
+        let position = source.position(edits[first_idx].span().start());
+        let header = Block {
+          origin: input.origin(),
+          line: position.line(),
+          column: position.column(),
+        };
+        let first_block = drawn == Drawn::Nothing;
+        style.open_block(&mut paint, gutter, &header, first_block)?;
+        drawn = Drawn::Blocks;
+
+        suggest::walk_input_rows(
+          edits,
+          source_idx,
+          source,
+          self.context_before,
+          self.context_after,
+          |event| emitter.emit_row(&mut paint, event),
+        )?;
+
+        style.close_block(&mut paint, gutter)?;
+        footer = FooterContext::AfterBlock;
+      }
     }
 
     style.close_render(&mut paint, gutter, drawn)?;
     Ok(())
   }
+}
+
+/// Streams suggestion rows onto a [`Painter`] using pre-reserved mark scratch space.
+struct SuggestionEmitter<'a> {
+  style: &'static dyn Presentation,
+  gutter: u64,
+  measure: Measure,
+  marks: &'a mut Vec<Mark<()>>,
+}
+
+impl SuggestionEmitter<'_> {
+  fn emit_row(&mut self, paint: &mut Painter<'_>, event: suggest::RowEvent<'_>) -> fmt::Result {
+    match event {
+      suggest::RowEvent::Context(line) => self.emit_context_row(paint, line),
+      suggest::RowEvent::Gap => self
+        .style
+        .elision_row(paint, Frame::new(self.gutter, 0, &[])),
+      suggest::RowEvent::Insert { hunk, number, row } => self.emit_new_row(
+        paint,
+        NewRowSpec {
+          wall: Wall::Source,
+          hunk,
+          number,
+          is_first_line: true,
+          row,
+          with_markers: true,
+        },
+      ),
+      suggest::RowEvent::Remove { hunk, line } => {
+        self.emit_old_row(paint, Wall::Source, hunk, line, true)
+      }
+      suggest::RowEvent::Old { hunk, line } => {
+        self.emit_old_row(paint, Wall::Removed, hunk, line, false)
+      }
+      suggest::RowEvent::New {
+        hunk,
+        number,
+        is_first_line,
+        row,
+      } => self.emit_new_row(
+        paint,
+        NewRowSpec {
+          wall: Wall::Added,
+          hunk,
+          number,
+          is_first_line,
+          row,
+          with_markers: false,
+        },
+      ),
+    }
+  }
+
+  fn place_line(&mut self, hunk: suggest::Hunk<'_>, line: Line<'_>) -> Row {
+    self.marks.clear();
+    hunk.for_each_touching_span(line, |span| {
+      self.marks.push(Mark::with_focus(span, Focus::Whole, ()));
+    });
+    self
+      .measure
+      .cells(line)
+      .place_marks(self.marks, self.measure.budget)
+  }
+
+  fn emit_context_row(&self, paint: &mut Painter<'_>, line: Line<'_>) -> fmt::Result {
+    let cells = self.measure.cells(line);
+    let row = cells.place_marks::<()>(&mut [], self.measure.budget);
+    self
+      .style
+      .line_field(paint, self.gutter, line.number(), Wall::Source)?;
+    paint.styled_with(Role::SourceText, |shown| {
+      if row.left_elided {
+        fmt::Write::write_char(shown, '\u{2026}')?;
+      }
+      cells.write_expanded_range(shown, row.drawn_start, row.drawn_end, row.start_column)?;
+      if row.right_elided {
+        fmt::Write::write_char(shown, '\u{2026}')?;
+      }
+      Ok(())
+    })?;
+    paint.newline()
+  }
+
+  fn emit_old_row(
+    &mut self,
+    paint: &mut Painter<'_>,
+    wall: Wall,
+    hunk: suggest::Hunk<'_>,
+    line: Line<'_>,
+    with_markers: bool,
+  ) -> fmt::Result {
+    let row = self.place_line(hunk, line);
+    let drawn = &line.text()[row.drawn_start..row.drawn_end];
+    let abs_base = line.span().start() + row.drawn_start;
+
+    self
+      .style
+      .line_field(paint, self.gutter, line.number(), wall)?;
+    paint.styled_runs(|runs| {
+      if row.left_elided {
+        runs.write_in(Role::SourceText, |shown| {
+          fmt::Write::write_char(shown, '\u{2026}')
+        })?;
+      }
+      for unit in units_from(drawn, self.measure.tab_width, row.start_column) {
+        let role = if hunk.is_removed(abs_base + unit.start, abs_base + unit.end) {
+          Role::Deletion
+        } else {
+          Role::SourceText
+        };
+        runs.write_in(role, |shown| write_unit(shown, unit.cluster, unit.cells))?;
+      }
+      if row.right_elided {
+        runs.write_in(Role::SourceText, |shown| {
+          fmt::Write::write_char(shown, '\u{2026}')
+        })?;
+      }
+      Ok(())
+    })?;
+    paint.newline()?;
+
+    if !with_markers {
+      return Ok(());
+    }
+
+    let any_marked = units_from(drawn, self.measure.tab_width, row.start_column)
+      .any(|unit| unit.cells > 0 && hunk.is_removed(abs_base + unit.start, abs_base + unit.end));
+    if !any_marked {
+      return Ok(());
+    }
+
+    self.style.suggestion_marker_field(paint, self.gutter)?;
+    let mut pending_spaces = u64::from(row.left_elided);
+    let mut pending_marks = 0u64;
+    for unit in units_from(drawn, self.measure.tab_width, row.start_column) {
+      if hunk.is_removed(abs_base + unit.start, abs_base + unit.end) {
+        if unit.cells > 0 {
+          if pending_marks == 0 && pending_spaces > 0 {
+            paint.pad(pending_spaces)?;
+            pending_spaces = 0;
+          }
+          pending_marks += unit.cells;
+        }
+      } else {
+        if pending_marks > 0 {
+          write_marker_run(paint, Role::Deletion, '-', pending_marks)?;
+          pending_marks = 0;
+        }
+        pending_spaces += unit.cells;
+      }
+    }
+    if pending_marks > 0 {
+      write_marker_run(paint, Role::Deletion, '-', pending_marks)?;
+    }
+    paint.newline()
+  }
+
+  fn emit_new_row(&mut self, paint: &mut Painter<'_>, spec: NewRowSpec<'_>) -> fmt::Result {
+    let (left_elided, cut_abs) = if spec.is_first_line {
+      let first_line = spec.hunk.first_line();
+      let first_window = self.place_line(spec.hunk, first_line);
+      (
+        first_window.left_elided,
+        (first_window.drawn_start > 0)
+          .then_some(first_line.span().start() + first_window.drawn_start),
+      )
+    } else {
+      (false, None)
+    };
+
+    let width = self.measure.budget.cells;
+    let byte_cap = usize::try_from(self.measure.budget.bytes).unwrap_or(usize::MAX);
+    let prefix_cells = u64::from(left_elided);
+
+    let mut fits = true;
+    let mut drawn_cells = prefix_cells;
+    let mut col = if left_elided { 2u64 } else { 1u64 };
+    let mut examined_bytes = 0usize;
+    'fit: for (text, _changed) in trimmed_new_segments(spec.row, cut_abs) {
+      if text.len() > byte_cap.saturating_sub(examined_bytes) {
+        fits = false;
+        break;
+      }
+      examined_bytes += text.len();
+      for unit in units_from(text, self.measure.tab_width, col) {
+        if width.saturating_sub(drawn_cells) < unit.cells {
+          fits = false;
+          break 'fit;
+        }
+        drawn_cells += unit.cells;
+        col = unit.column + unit.cells;
+      }
+    }
+
+    let (draw_left_elided, right_elided, content_limit) = if fits {
+      (left_elided, false, width.saturating_sub(prefix_cells))
+    } else if width <= 1 {
+      (false, true, 0)
+    } else {
+      (left_elided, true, width.saturating_sub(prefix_cells + 1))
+    };
+
+    let window = NewRowWindow {
+      cut_abs,
+      tab_width: self.measure.tab_width,
+      start_col: if draw_left_elided { 2 } else { 1 },
+      content_limit,
+      byte_cap,
+    };
+
+    self
+      .style
+      .line_field(paint, self.gutter, spec.number, spec.wall)?;
+    paint.styled_runs(|runs| {
+      if draw_left_elided {
+        runs.write_in(Role::SourceText, |shown| {
+          fmt::Write::write_char(shown, '\u{2026}')
+        })?;
+      }
+      visit_drawn_new_units(spec.row, window, |cluster, cells, changed| {
+        let role = if changed {
+          Role::Insertion
+        } else {
+          Role::SourceText
+        };
+        runs.write_in(role, |shown| write_unit(shown, cluster, cells))
+      })?;
+      if right_elided {
+        runs.write_in(Role::SourceText, |shown| {
+          fmt::Write::write_char(shown, '\u{2026}')
+        })?;
+      }
+      Ok(())
+    })?;
+    paint.newline()?;
+
+    if !spec.with_markers {
+      return Ok(());
+    }
+
+    let mut any_marked = false;
+    let _ = visit_drawn_new_units(spec.row, window, |_cluster, cells, changed| {
+      if changed && cells > 0 {
+        any_marked = true;
+      }
+      Ok(())
+    });
+    if !any_marked {
+      return Ok(());
+    }
+
+    self.style.suggestion_marker_field(paint, self.gutter)?;
+    let mut pending_spaces = u64::from(draw_left_elided);
+    let mut pending_marks = 0u64;
+    visit_drawn_new_units(spec.row, window, |_cluster, cells, changed| {
+      if changed {
+        if cells > 0 {
+          if pending_marks == 0 && pending_spaces > 0 {
+            paint.pad(pending_spaces)?;
+            pending_spaces = 0;
+          }
+          pending_marks += cells;
+        }
+      } else {
+        if pending_marks > 0 {
+          write_marker_run(paint, Role::Insertion, '+', pending_marks)?;
+          pending_marks = 0;
+        }
+        pending_spaces += cells;
+      }
+      Ok(())
+    })?;
+    if pending_marks > 0 {
+      write_marker_run(paint, Role::Insertion, '+', pending_marks)?;
+    }
+    paint.newline()
+  }
+}
+
+/// Parameters describing one new suggestion row emitted by [`SuggestionEmitter`].
+#[derive(Clone, Copy)]
+struct NewRowSpec<'a> {
+  wall: Wall,
+  hunk: suggest::Hunk<'a>,
+  number: u64,
+  is_first_line: bool,
+  row: suggest::NewRow<'a>,
+  with_markers: bool,
+}
+
+/// Window bounds applied when streaming a new suggestion row.
+#[derive(Clone, Copy)]
+struct NewRowWindow {
+  cut_abs: Option<usize>,
+  tab_width: u64,
+  start_col: u64,
+  content_limit: u64,
+  byte_cap: usize,
+}
+
+/// Writes `count` copies of `marker` in `role` onto `paint`.
+fn write_marker_run(paint: &mut Painter<'_>, role: Role, marker: char, count: u64) -> fmt::Result {
+  paint.styled_with(role, |shown| {
+    for _ in 0..count {
+      fmt::Write::write_char(shown, marker)?;
+    }
+    Ok(())
+  })
+}
+
+/// Yields `(text, is_changed)` slices of `row`, optionally sliced past `cut_abs` on the left.
+fn trimmed_new_segments<'a>(
+  row: suggest::NewRow<'a>,
+  cut_abs: Option<usize>,
+) -> impl Iterator<Item = (&'a str, bool)> {
+  row.segments().filter_map(move |segment| {
+    let Some(cut) = cut_abs else {
+      return (!segment.text.is_empty()).then_some((segment.text, segment.is_changed()));
+    };
+    match segment.origin {
+      suggest::PieceOrigin::Source { start } => {
+        let end = start + segment.text.len();
+        if end <= cut {
+          None
+        } else if start < cut {
+          let sliced = &segment.text[cut - start..];
+          (!sliced.is_empty()).then_some((sliced, false))
+        } else {
+          (!segment.text.is_empty()).then_some((segment.text, false))
+        }
+      }
+      suggest::PieceOrigin::Edit { span } => {
+        if (span.end() > cut || span.start() >= cut) && !segment.text.is_empty() {
+          Some((segment.text, true))
+        } else {
+          None
+        }
+      }
+    }
+  })
+}
+
+/// Streams each drawn unit of a windowed new row within `window`.
+fn visit_drawn_new_units(
+  row: suggest::NewRow<'_>,
+  window: NewRowWindow,
+  mut visit: impl FnMut(&str, u64, bool) -> fmt::Result,
+) -> fmt::Result {
+  let mut col = window.start_col;
+  let mut emitted_cells = 0u64;
+  let mut emitted_bytes = 0usize;
+
+  'segments: for (text, changed) in trimmed_new_segments(row, window.cut_abs) {
+    let rem_bytes = window.byte_cap.saturating_sub(emitted_bytes);
+    if rem_bytes == 0 {
+      break;
+    }
+    let (slice, byte_cut) = if text.len() <= rem_bytes {
+      (text, false)
+    } else {
+      let mut end = rem_bytes;
+      while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+      }
+      (&text[..end], true)
+    };
+    for unit in units_from(slice, window.tab_width, col) {
+      if byte_cut && unit.end == slice.len() {
+        break 'segments;
+      }
+      if window.content_limit.saturating_sub(emitted_cells) < unit.cells {
+        break 'segments;
+      }
+      emitted_cells += unit.cells;
+      col = unit.column + unit.cells;
+      visit(unit.cluster, unit.cells, changed)?;
+    }
+    emitted_bytes += slice.len();
+    if byte_cut {
+      break;
+    }
+  }
+  Ok(())
 }
 
 /// Destination surface, capability, and optional SVG captured-message table for [`Terminal::emit`].
@@ -1715,6 +2143,7 @@ pub(super) struct Plan {
   anchors: Vec<LineRecord>,
   by_at: Vec<(usize, usize)>,
   opens: Vec<u64>,
+  suggest_marks: Vec<Mark<()>>,
 }
 
 impl Plan {
@@ -1734,6 +2163,7 @@ impl Plan {
       anchors: Vec::new(),
       by_at: Vec::new(),
       opens: Vec::new(),
+      suggest_marks: Vec::new(),
     }
   }
 
@@ -1752,6 +2182,7 @@ impl Plan {
     self.anchors.clear();
     self.by_at.clear();
     self.opens.clear();
+    self.suggest_marks.clear();
   }
 
   /// Populates this plan for `diagnostic` and every drawn related diagnostic against `inputs`,
@@ -1767,13 +2198,20 @@ impl Plan {
   ) -> Result<(), RenderError> {
     self.clear();
 
+    let mut max_suggest_edits = 0usize;
     related::walk(diagnostic, config.related_depth, |event| match event {
-      related::Event::Enter(current, _) => self.build_one(current, inputs, config),
+      related::Event::Enter(current, _) => {
+        for suggestion in current.suggestions() {
+          max_suggest_edits = max_suggest_edits.max(suggestion.edits().len());
+        }
+        self.build_one(current, inputs, config)
+      }
       related::Event::Omitted(_) | related::Event::Leave => Ok(()),
     })?;
 
-    // Pre-reserve the connector margin buffer up to the widest block depth across the whole tree
-    // before emitting a single byte to the surface so OOM can never happen mid-render.
+    // Pre-reserve the connector margin and suggestion mark scratch buffers up to the widest
+    // requirements across the whole tree before emitting a single byte to the surface so OOM can
+    // never happen mid-render.
     let max_depth = self
       .blocks
       .iter()
@@ -1781,6 +2219,7 @@ impl Plan {
       .max()
       .unwrap_or(0);
     try_reserve_for(&mut self.margin, max_depth)?;
+    try_reserve_for(&mut self.suggest_marks, max_suggest_edits)?;
     Ok(())
   }
 
@@ -1852,11 +2291,45 @@ impl Plan {
     // Order this diagnostic's blocks by the earliest caller position in each input.
     self.blocks[blocks_from..].sort_unstable_by_key(|block| block.at);
 
-    let gutter = self.excerpts[excerpts_from..]
+    let mut gutter = self.excerpts[excerpts_from..]
       .iter()
       .map(|excerpt| digits(excerpt.line.number))
       .max()
       .unwrap_or(1);
+
+    for suggestion in diagnostic.suggestions() {
+      let edits = suggestion.edits();
+      if !suggest::has_drawable_blocks(edits, inputs) {
+        continue;
+      }
+      let mut after = None;
+      while let Some((first_idx, source_idx)) = suggest::next_input(edits, after) {
+        after = Some(first_idx);
+        let source = inputs[source_idx].source();
+        let _ = suggest::walk_input_rows(
+          edits,
+          source_idx,
+          source,
+          config.context_before,
+          config.context_after,
+          |event| -> Result<(), ()> {
+            let number = match event {
+              suggest::RowEvent::Context(line)
+              | suggest::RowEvent::Remove { line, .. }
+              | suggest::RowEvent::Old { line, .. } => Some(line.number()),
+              suggest::RowEvent::Insert { number, .. } | suggest::RowEvent::New { number, .. } => {
+                Some(number)
+              }
+              suggest::RowEvent::Gap => None,
+            };
+            if let Some(n) = number {
+              gutter = gutter.max(digits(n));
+            }
+            Ok(())
+          },
+        );
+      }
+    }
 
     try_push(
       &mut self.diagnostics,

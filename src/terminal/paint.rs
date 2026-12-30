@@ -407,6 +407,22 @@ impl<'a> Painter<'a> {
     written.and(reset)
   }
 
+  /// Streams a sequence of role-tagged units onto the surface in one pass, coalescing adjacent
+  /// units of the same role and guaranteeing that any opened role is offered a matching close even
+  /// if a write refuses.
+  pub(super) fn styled_runs(
+    &mut self,
+    body: impl FnOnce(&mut Runs<'_, 'a>) -> fmt::Result,
+  ) -> fmt::Result {
+    let mut runs = Runs {
+      painter: self,
+      active: None,
+    };
+    let written = body(&mut runs);
+    let closed = runs.close_active();
+    written.and(closed)
+  }
+
   /// Writes `count` spaces — see [`pad`].
   pub(super) fn pad(&mut self, count: u64) -> fmt::Result {
     pad(self.out, count)
@@ -444,6 +460,47 @@ impl<'a> Painter<'a> {
       ColorCapability::Ansi256 => style.to_ansi256(),
       ColorCapability::TrueColor => style,
     }
+  }
+}
+
+/// Active multi-role writer passed to [`Painter::styled_runs`].
+pub(super) struct Runs<'p, 'a> {
+  painter: &'p mut Painter<'a>,
+  active: Option<(Role, Style)>,
+}
+
+impl Runs<'_, '_> {
+  /// Ensures `role` is the active styled run on the surface, then calls `write`.
+  pub(super) fn write_in(
+    &mut self,
+    role: Role,
+    write: impl FnOnce(&mut Shown<'_>) -> fmt::Result,
+  ) -> fmt::Result {
+    match self.active {
+      Some((active_role, _)) if active_role == role => {}
+      Some((active_role, active_style)) => {
+        self.active = None;
+        self.painter.out.close(active_role, active_style)?;
+        let style = self.painter.narrow(self.painter.palette.style(role));
+        let opened = self.painter.out.open(role, style);
+        self.active = Some((role, style));
+        opened?;
+      }
+      None => {
+        let style = self.painter.narrow(self.painter.palette.style(role));
+        let opened = self.painter.out.open(role, style);
+        self.active = Some((role, style));
+        opened?;
+      }
+    }
+    write(&mut Shown(self.painter.out))
+  }
+
+  fn close_active(&mut self) -> fmt::Result {
+    if let Some((role, style)) = self.active.take() {
+      return self.painter.out.close(role, style);
+    }
+    Ok(())
   }
 }
 

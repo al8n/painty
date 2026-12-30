@@ -3149,7 +3149,21 @@ impl super::present::Presentation for Recorder {
     Ok(())
   }
 
-  fn line_field(&self, _: &mut super::paint::Painter<'_>, _: u64, _: u64) -> core::fmt::Result {
+  fn line_field(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: u64,
+    _: u64,
+    _: super::present::Wall,
+  ) -> core::fmt::Result {
+    Ok(())
+  }
+
+  fn suggestion_marker_field(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: u64,
+  ) -> core::fmt::Result {
     Ok(())
   }
 

@@ -35,7 +35,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits, slot},
 };
 use crate::{Diagnostic, Role};
@@ -174,12 +174,26 @@ impl Presentation for Codespan {
     paint.newline()
   }
 
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.pad(gutter - digits(number))?;
     paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, BAR.encode_utf8(&mut [0; 4]))?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, BAR.encode_utf8(&mut [0; 4]))?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The plan's columns and one blank. Both ends of a multi-line span are drawn on rows of their

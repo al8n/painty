@@ -34,7 +34,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits, slot},
 };
 use crate::{Diagnostic, Role, Severity};
@@ -188,13 +188,27 @@ impl Presentation for Ariadne {
   }
 
   /// ` NN │ ` — the number, right-aligned, and the frame's own wall.
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.frame_char(' ')?;
     paint.pad(gutter - digits(number))?;
     paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, "│")?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, "│")?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The arrow, and the run that reaches it.
