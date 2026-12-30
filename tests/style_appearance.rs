@@ -730,8 +730,9 @@ fn render(case: &Case, terminal: Terminal<Theme>) -> String {
   if let Some(label) = case.primary_label {
     diagnostic = diagnostic.with_primary_label(label);
   }
-  if let Some(help) = case.help {
-    diagnostic = diagnostic.with_help(help);
+  let help_note: Vec<painty::Note<'_>> = case.help.into_iter().map(painty::Note::help).collect();
+  if !help_note.is_empty() {
+    diagnostic = diagnostic.with_notes(&help_note);
   }
 
   let mut input = Input::new(Source::new(case.text));

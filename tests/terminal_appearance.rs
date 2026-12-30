@@ -56,6 +56,7 @@ fn every_style(terminal: Terminal<Theme>) -> [Terminal<Theme>; 4] {
 #[test]
 fn a_single_label_reads_the_way_a_reader_expects() {
   let message = "`width` is defined twice";
+  let notes = [painty::Note::help("rename one of the two definitions")];
   let diagnostic = Diagnostic::new(
     "mylang::schema::duplicate-field",
     Severity::Error,
@@ -63,7 +64,7 @@ fn a_single_label_reads_the_way_a_reader_expects() {
     Location::new(0, Span::new(29, 34)),
   )
   .with_primary_label("redefined here")
-  .with_help("rename one of the two definitions");
+  .with_notes(&notes);
 
   assert_eq!(
     render(&diagnostic, SCHEMA, Some("widget.graphql")),
@@ -892,6 +893,7 @@ fn each_capability_emits_only_the_escape_families_it_promises() {
   // A control character is in the source deliberately: no capability may turn one into an escape.
   let text = "let \u{7f}x = 1;\n";
   let message = "a message";
+  let notes = [painty::Note::help("do this")];
   let diagnostic = Diagnostic::new(
     "mylang::test::rule",
     Severity::Error,
@@ -899,7 +901,7 @@ fn each_capability_emits_only_the_escape_families_it_promises() {
     Location::new(0, Span::new(4, 6)),
   )
   .with_primary_label("here")
-  .with_help("do this");
+  .with_notes(&notes);
 
   let at = |theme: Theme, capability| {
     let mut out = String::new();
@@ -1207,6 +1209,7 @@ fn no_capability_lets_caller_text_steer_the_terminal() {
     Location::new(0, Span::new(4, 5)),
     label_text.as_str(),
   )];
+  let notes = [painty::Note::help(&message)];
   let diagnostic = Diagnostic::new(
     "mylang::test::rule",
     Severity::Error,
@@ -1215,7 +1218,7 @@ fn no_capability_lets_caller_text_steer_the_terminal() {
   )
   .with_primary_label(&label_text)
   .with_labels(&labels)
-  .with_help(&message);
+  .with_notes(&notes);
 
   for capability in [
     ColorCapability::None,
@@ -1406,6 +1409,7 @@ fn a_tab_in_non_source_text_cannot_move_the_cursor_either() {
   );
 
   let labels = [Label::new(Location::new(0, Span::new(4, 5)), secondary)];
+  let notes = [painty::Note::help(help)];
   let diagnostic = Diagnostic::new(
     code,
     Severity::Error,
@@ -1414,7 +1418,7 @@ fn a_tab_in_non_source_text_cannot_move_the_cursor_either() {
   )
   .with_primary_label(primary)
   .with_labels(&labels)
-  .with_help(help);
+  .with_notes(&notes);
 
   for capability in [
     ColorCapability::None,
@@ -1512,6 +1516,7 @@ fn no_control_character_at_all_survives_a_caller_string() {
       Location::new(0, Span::new(4, 5)),
       secondary.as_str(),
     )];
+    let notes = [painty::Note::help(&help)];
     let diagnostic = Diagnostic::new(
       &code,
       Severity::Error,
@@ -1520,7 +1525,7 @@ fn no_control_character_at_all_survives_a_caller_string() {
     )
     .with_primary_label(&primary)
     .with_labels(&labels)
-    .with_help(&help);
+    .with_notes(&notes);
 
     for terminal in every_style(Terminal::plain()) {
       let mut out = String::new();

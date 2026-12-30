@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Extended `Diagnostic` with ordered `Note`s (`NoteKind::{Note, Help}`), `Suggestion` / `Edit` /
+  `Applicability`, nested `related` diagnostics (bounded to depth 8 and 1,024 drawn), a rule `url`
+  (OSC 8 hyperlinks and optional `see` link line on `Terminal`, `<a>` anchors in HTML), and
+  `unnecessary` / `deprecated` flags; replaced `with_help` / `help()` with `with_notes` /
+  `notes()`; added `Role::{Note, Insertion, Deletion}` and `#[non_exhaustive]` on `PathSegment`
+  and `LineBreak`.
+- Added a fourth `notes` buffer parameter and `Adapted::notes_dropped` to `painty::tokora::adapt`.
+- Updated SVG stylesheet emission to include CSS rules only for roles used in the rendered image,
+  and captured messages across the entire drawn related-diagnostic tree in one pass.
 - The `tokora` adapter reads tokora 0.14, whose label phrases, primary label and help line are
   borrowed from the diagnostic: `From<tokora::diagnostic::Label<'a>>` for `Label<'a>` replaces
   `From<tokora::diagnostic::Label>` for `Label<'static>`, and a phrase a diagnostic composed,

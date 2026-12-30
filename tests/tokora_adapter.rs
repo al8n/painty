@@ -11,7 +11,7 @@
 use core::{cell::Cell, fmt};
 
 use painty::{
-  Label, Location, PathSegment, Severity, Source, Span,
+  Label, Location, Note, PathSegment, Severity, Source, Span,
   tokora::{Adapted, adapt},
 };
 use tokora::{
@@ -91,14 +91,20 @@ fn empty_labels<const N: usize>() -> [Label<'static>; N] {
   [Label::new(Location::entire(0), ""); N]
 }
 
+fn empty_notes<const N: usize>() -> [Note<'static>; N] {
+  [Note::help(""); N]
+}
+
 #[test]
 fn the_whole_contract_reaches_the_view() {
   let error = Redefined::default();
   let mut labels = empty_labels::<4>();
   let mut path: [PathSegment<'_>; 4] = [PathSegment::Index(0); 4];
+  let mut notes = empty_notes::<2>();
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
   assert!(adapted.is_complete());
+  assert!(!adapted.notes_dropped());
 
   let diagnostic = adapted.diagnostic();
   assert_eq!(diagnostic.code(), "mylang::schema::duplicate-field");
@@ -106,7 +112,10 @@ fn the_whole_contract_reaches_the_view() {
   assert_eq!(diagnostic.message().to_string(), "`width` is defined twice");
   assert_eq!(diagnostic.primary(), Location::new(0, Span::new(29, 34)));
   assert_eq!(diagnostic.primary_label(), Some("redefined here"));
-  assert_eq!(diagnostic.help(), Some("rename one of the two definitions"));
+  assert_eq!(
+    diagnostic.notes(),
+    &[Note::help("rename one of the two definitions")]
+  );
   assert_eq!(
     diagnostic.labels(),
     &[Label::new(
@@ -122,7 +131,8 @@ fn the_adapted_view_resolves_against_a_source_like_any_other() {
   let error = Redefined::default();
   let mut labels = empty_labels::<4>();
   let mut path: [PathSegment<'_>; 0] = [];
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let mut notes = empty_notes::<1>();
+  let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
   let diagnostic = adapted.diagnostic();
 
   let source = Source::new(SCHEMA);
@@ -164,8 +174,9 @@ fn a_result_path_crosses_intact() {
   };
   let mut labels = empty_labels::<4>();
   let mut path: [PathSegment<'_>; 4] = [PathSegment::Index(0); 4];
+  let mut notes = empty_notes::<1>();
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
   assert!(adapted.is_complete());
   assert_eq!(
     adapted.diagnostic().path(),
@@ -252,9 +263,10 @@ fn text_a_diagnostic_composed_reaches_the_view_like_a_literal_one() {
   let error = Composed::new("HashSet<String>", "Vec<String>", "MainDb");
   let mut labels = empty_labels::<4>();
   let mut path: [PathSegment<'_>; 0] = [];
+  let mut notes = empty_notes::<1>();
 
   // `painty` allocates nothing, so what arrives here is the strings `error` owns, lent.
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
   assert!(adapted.is_complete());
 
   let diagnostic = adapted.diagnostic();
@@ -271,7 +283,7 @@ fn text_a_diagnostic_composed_reaches_the_view_like_a_literal_one() {
     diagnostic.labels()[0].location(),
     Location::new(0, Span::new(16, 21))
   );
-  assert_eq!(diagnostic.help(), Some("did you mean `MainDb`?"));
+  assert_eq!(diagnostic.notes(), &[Note::help("did you mean `MainDb`?")]);
 }
 
 #[test]
@@ -286,13 +298,28 @@ fn overflow_is_reported_rather_than_dropped_in_silence() {
   };
   let mut labels = empty_labels::<2>();
   let mut path: [PathSegment<'_>; 1] = [PathSegment::Index(0)];
+  let mut notes = empty_notes::<1>();
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut notes);
   assert!(!adapted.is_complete());
   assert!(adapted.labels_dropped());
   assert!(adapted.path_segments_dropped());
+  assert!(!adapted.notes_dropped());
   assert_eq!(adapted.diagnostic().labels().len(), 2);
   assert_eq!(adapted.diagnostic().path().len(), 1);
+}
+
+#[test]
+fn a_help_with_an_empty_notes_buffer_is_reported_as_dropped() {
+  let error = Redefined::default();
+  let mut labels = empty_labels::<4>();
+  let adapted = adapt(&error, &mut labels, &mut [], &mut []);
+
+  assert!(!adapted.is_complete());
+  assert!(!adapted.labels_dropped());
+  assert!(!adapted.path_segments_dropped());
+  assert!(adapted.notes_dropped());
+  assert!(adapted.diagnostic().notes().is_empty());
 }
 
 #[test]
@@ -304,10 +331,12 @@ fn a_buffer_that_exactly_fits_is_not_reported_as_overflowing() {
     ..Redefined::default()
   };
   let mut labels = empty_labels::<2>();
+  let mut notes = empty_notes::<1>();
 
-  let adapted = adapt(&error, &mut labels, &mut []);
+  let adapted = adapt(&error, &mut labels, &mut [], &mut notes);
   assert!(adapted.is_complete());
   assert!(!adapted.labels_dropped());
+  assert!(!adapted.notes_dropped());
   assert_eq!(adapted.diagnostic().labels().len(), 2);
 }
 
@@ -317,7 +346,8 @@ fn empty_buffers_are_a_legitimate_answer() {
     labels: 0,
     ..Redefined::default()
   };
-  let adapted = adapt(&error, &mut [], &mut []);
+  let mut notes = empty_notes::<1>();
+  let adapted = adapt(&error, &mut [], &mut [], &mut notes);
 
   assert!(adapted.is_complete());
   assert!(adapted.diagnostic().labels().is_empty());
@@ -392,7 +422,7 @@ fn a_declared_count_is_not_believed() {
   };
   let mut labels = empty_labels::<8>();
 
-  let adapted = adapt(&error, &mut labels, &mut []);
+  let adapted = adapt(&error, &mut labels, &mut [], &mut []);
 
   // One real label, and the walk stopped at the hole rather than reading a million indices or
   // reserving for them.
@@ -528,7 +558,7 @@ fn a_count_of_zero_does_not_hide_data_the_accessor_has() {
   let mut labels = empty_labels::<2>();
   let mut path: [PathSegment<'_>; 2] = [PathSegment::Index(0); 2];
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut []);
 
   // The accessor has three of each and the buffers hold two, so both truncated — and the flag has
   // to say so. Reading the declared zero instead reported a complete view over nothing.
@@ -549,7 +579,7 @@ fn a_count_of_zero_does_not_hide_data_the_accessor_has() {
 #[test]
 fn a_zero_capacity_buffer_still_reports_the_data_it_could_not_take() {
   let error = UnderReports::new();
-  let adapted = adapt(&error, &mut [], &mut []);
+  let adapted = adapt(&error, &mut [], &mut [], &mut []);
 
   assert!(adapted.labels_dropped());
   assert!(adapted.path_segments_dropped());
@@ -565,7 +595,7 @@ fn the_accessor_is_called_capacity_plus_one_times_and_no_more() {
   let mut labels = empty_labels::<2>();
   let mut path: [PathSegment<'_>; 1] = [PathSegment::Index(0)];
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut []);
   assert!(!adapted.is_complete());
 
   // Two slots plus a probe; one slot plus a probe. Asserted rather than argued, because the bound
@@ -583,7 +613,7 @@ fn the_work_is_bounded_by_the_buffer_and_not_by_the_diagnostic() {
   let mut labels = empty_labels::<3>();
   let mut path: [PathSegment<'_>; 2] = [PathSegment::Index(0); 2];
 
-  let adapted = adapt(&error, &mut labels, &mut path);
+  let adapted = adapt(&error, &mut labels, &mut path, &mut []);
 
   // Three slots filled and one probe to learn there was more: four calls into caller code, not a
   // million. This is the assertion the API decision was made for — counting the overflow exactly
@@ -605,7 +635,7 @@ fn an_empty_buffer_costs_exactly_one_question() {
   let error = Endless {
     answered: Cell::new(0),
   };
-  let adapted = adapt(&error, &mut [], &mut []);
+  let adapted = adapt(&error, &mut [], &mut [], &mut []);
 
   assert_eq!(error.answered.get(), 1, "zero slots, one probe");
   assert!(adapted.labels_dropped());
@@ -617,8 +647,9 @@ fn the_view_borrows_the_buffers_it_was_given() {
   let error = Redefined::default();
   let mut labels = empty_labels::<4>();
   let mut path: [PathSegment<'_>; 0] = [];
+  let mut notes = empty_notes::<1>();
 
-  let adapted: Adapted<'_> = adapt(&error, &mut labels, &mut path);
+  let adapted: Adapted<'_> = adapt(&error, &mut labels, &mut path, &mut notes);
   let first = adapted.diagnostic();
   let second = adapted.diagnostic();
 

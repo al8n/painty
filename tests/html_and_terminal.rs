@@ -600,6 +600,7 @@ fn indexed_rendering_is_identical_over_specimens_and_generated_texts() {
       Label::new(Location::new(0, Span::new(s1_a, s1_b)), "first secondary"),
       Label::new(Location::new(0, Span::new(s2_a, s2_b)), "second secondary"),
     ];
+    let notes = [painty::Note::help("check this")];
     let diagnostic = Diagnostic::new(
       "test::generated",
       Severity::Error,
@@ -608,7 +609,7 @@ fn indexed_rendering_is_identical_over_specimens_and_generated_texts() {
     )
     .with_primary_label("primary")
     .with_labels(&labels)
-    .with_help("check this");
+    .with_notes(&notes);
 
     assert_renders_match_with_index(&diagnostic, &text, &format!("generated case {case}"));
   }
