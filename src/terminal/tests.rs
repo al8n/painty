@@ -2404,8 +2404,8 @@ fn opens_in_margin(source: Source<'_>, span: Span) -> bool {
 
 /// The cells one span's ENDS occupy, whatever the style draws them with.
 ///
-/// Layer 2 decides the lines and the ends; [`Terminal::underline`] decides the cells, and it is the
-/// public entry the hand-written `PLACEMENTS` table already holds to the cell grid. The two
+/// Layer 2 decides the lines and the ends; `Terminal::underline` decides the cells, and it is the
+/// test helper the hand-written `PLACEMENTS` table already holds to the cell grid. The two
 /// dimensions are separated on purpose: what this oracle must not share with the renderer is how
 /// rows and ends are ASSIGNED, and that comes from `Region::lines` rather than from the walk the
 /// renderer uses — which `walking_a_set_of_spans_answers_what_resolving_each_one_does` holds it to.
@@ -3631,4 +3631,53 @@ fn scratch_debug_default_and_clear() {
   scratch.clear();
   let fresh = super::Scratch::new();
   assert!(!format!("{fresh:?}").is_empty());
+}
+
+#[test]
+fn the_geometry_costs_the_window_and_not_the_line() {
+  // Interleave small (1 MB) and large (8 MB) batches ten times and compare the minimum of each,
+  // cancelling machine speed and isolating scheduling jitter on contended runners.
+  const BATCHES: usize = 10;
+
+  let small_text = format!("{}\n", "a".repeat(1_000_000));
+  let large_text = format!("{}\n", "a".repeat(8_000_000));
+  let small_source = Source::new(&small_text);
+  let large_source = Source::new(&large_text);
+  let small_region = small_source.resolve(Span::new(1_000_000 - 10, 1_000_000 - 5));
+  let large_region = large_source.resolve(Span::new(8_000_000 - 10, 8_000_000 - 5));
+  let small_line = small_region.lines().next().expect("a line");
+  let large_line = large_region.lines().next().expect("a line");
+  let terminal = Terminal::plain();
+
+  // Warm both code paths and pages before sampling.
+  let _ = core::hint::black_box(terminal.underline(small_line));
+  let _ = core::hint::black_box(terminal.underline(large_line));
+
+  let mut small_min = core::time::Duration::MAX;
+  let mut large_min = core::time::Duration::MAX;
+  for _ in 0..BATCHES {
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+      core::hint::black_box(terminal.underline(core::hint::black_box(small_line)));
+    }
+    small_min = small_min.min(started.elapsed());
+
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+      core::hint::black_box(terminal.underline(core::hint::black_box(large_line)));
+    }
+    large_min = large_min.min(started.elapsed());
+  }
+
+  assert!(
+    small_min > core::time::Duration::from_micros(50),
+    "the smaller measurement is {small_min:?}, too close to the timer to divide by"
+  );
+
+  let growth = large_min.as_secs_f64() / small_min.as_secs_f64();
+  assert!(
+    growth < 3.0,
+    "eight times the line cost {growth:.2} times the geometry ({small_min:?} then {large_min:?}) — \
+     the walk is following the line rather than stopping at the window"
+  );
 }

@@ -167,15 +167,12 @@ fn width_defaults_and_clamping_match_the_contract() {
   assert_eq!(out_default, out_max);
   assert!(!out_default.contains('…'));
 
-  // `Terminal::underline` uses `self.width`, matching `render()`.
+  // A configured width of 60 windows a far span around `TARGET` and aligns the caret to it.
   let far = format!("{}{TARGET}{}\n", "a".repeat(5_000), "b".repeat(5_000));
   let source = Source::new(&far);
-  let region = source.resolve(Span::new(5_000, 5_000 + TARGET.len()));
-  let drawn_line = region.lines().next().expect("line");
-  let ul = Terminal::plain().with_width(60).underline(drawn_line);
   let mut rendered = String::new();
   let far_diag = Diagnostic::new(
-    "test::ul",
+    "test::width60",
     Severity::Error,
     &message,
     Location::new(0, Span::new(5_000, 5_000 + TARGET.len())),
@@ -185,9 +182,9 @@ fn width_defaults_and_clamping_match_the_contract() {
     .render(&far_diag, &[Input::new(source)], &mut rendered)
     .expect("writable");
   let (src, mark) = rustc_source_and_caret(&rendered);
-  let ul_start = cell_offset_of(src, TARGET) + 1;
-  assert_eq!(ul, ul_start..ul_start + TARGET.len() as u64);
-  assert_aligned(src, mark, TARGET, '^', "underline matches render");
+  assert!(displayed_cells(src) <= 60, "row exceeded 60 cells: {src:?}");
+  assert!(src.starts_with('…') && src.ends_with('…'));
+  assert_aligned(src, mark, TARGET, '^', "width 60 aligns mark to TARGET");
 }
 
 #[test]
@@ -908,5 +905,91 @@ fn closing_line_of_250_columns_and_short_closing_example_show_the_closing_end() 
       "width={width} (start primary + closing secondary): expected left-anchored row with trailing `…`, got {content:?}\n{out}"
     );
     assert!(displayed_cells(content) <= width);
+  }
+}
+
+#[test]
+fn adjacent_opening_and_closing_marks_on_one_line_stay_visible_together() {
+  // Exact minimal case: width 6, `"x\n0123456789abcdef\ny"`, primary opens at `'8'` (10..20),
+  // secondary closes at `'7'` (0..10). Focusing an opening mark on its first cluster rather than
+  // its whole suffix to EOL centers both `'7'` and `'8'` together (`…6789…`), aligning `^` under
+  // `'8'` and `-` under `'7'`.
+  let text = "x\n0123456789abcdef\ny";
+  let sec = [Label::new(Location::new(0, Span::new(0, 10)), "closes")];
+  let diag = Diagnostic::new(
+    "t",
+    Severity::Error,
+    &"adjacent ends",
+    Location::new(0, Span::new(10, 20)),
+  )
+  .with_primary_label("opens")
+  .with_labels(&sec);
+  let mut out = String::new();
+  Terminal::plain()
+    .with_width(6)
+    .render(&diag, &[Input::new(Source::new(text))], &mut out)
+    .expect("writable");
+  let lines: Vec<&str> = out.lines().collect();
+  let line2_idx = lines
+    .iter()
+    .position(|l| l.starts_with("2 | "))
+    .unwrap_or_else(|| panic!("no line 2 in:\n{out}"));
+  let line2_row = lines[line2_idx];
+  assert!(
+    line2_row.ends_with("…6789…"),
+    "expected `…6789…` framing both closing `7` and opening `8`, got {line2_row:?}\n{out}"
+  );
+  let open_row = lines[line2_idx + 1];
+  let close_row = lines[line2_idx + 2];
+  let open_col = displayed_cells(&open_row[..open_row.find('^').expect("opening `^`")]);
+  let close_col = displayed_cells(&close_row[..close_row.find('-').expect("closing `-`")]);
+  assert_eq!(
+    open_col,
+    cell_offset_of(line2_row, "8"),
+    "opening `^` misaligned with `8`:\n{out}"
+  );
+  assert_eq!(
+    close_col,
+    cell_offset_of(line2_row, "7"),
+    "closing `-` misaligned with `7`:\n{out}"
+  );
+
+  // Realistic `} else { ...` line with a long tail after `{`: primary opens at `{`, secondary
+  // closes at `}`. Both `}` and `{` remain visible in the same window.
+  let long_else = format!("{} }} else {{ {}\n", "a".repeat(200), "b".repeat(200));
+  let src_text = format!("if cond {{\n{long_else}  done();\n}}\n");
+  let close_pos = src_text.find("} else {").expect("closing brace");
+  let open_pos = close_pos + "} else ".len();
+  let close_span = Span::new(0, close_pos + 1);
+  let open_span = Span::new(open_pos, src_text.len() - 1);
+  let sec_close = [Label::new(Location::new(0, close_span), "first branch")];
+  let else_diag = Diagnostic::new(
+    "t",
+    Severity::Error,
+    &"branch mismatch",
+    Location::new(0, open_span),
+  )
+  .with_primary_label("else branch")
+  .with_labels(&sec_close);
+
+  for width in [60u64, 24] {
+    let mut else_out = String::new();
+    Terminal::plain()
+      .with_width(width)
+      .render(
+        &else_diag,
+        &[Input::new(Source::new(&src_text))],
+        &mut else_out,
+      )
+      .expect("writable");
+    let else_lines: Vec<&str> = else_out.lines().collect();
+    let row = else_lines
+      .iter()
+      .find(|l| l.starts_with("2 | "))
+      .unwrap_or_else(|| panic!("width={width}: no line 2:\n{else_out}"));
+    assert!(
+      row.contains("} else {"),
+      "width={width}: expected both `}}` and `{{` visible on line 2, got {row:?}\n{else_out}"
+    );
   }
 }
