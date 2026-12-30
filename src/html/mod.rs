@@ -222,6 +222,61 @@ impl Html {
     }
     .render(diagnostic, inputs)
   }
+
+  /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
+  ///
+  /// HTML rendering allocates nothing on its own, so formatting can fail only if the formatter or
+  /// a caller [`fmt::Display`] message returns an error.
+  #[inline]
+  #[must_use]
+  pub const fn display<'a>(
+    &'a self,
+    diagnostic: &'a Diagnostic<'a>,
+    inputs: &'a [Input<'a>],
+  ) -> Rendered<'a> {
+    Rendered {
+      html: self,
+      diagnostic,
+      inputs,
+    }
+  }
+
+  /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`].
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. If formatting fails without an I/O
+  /// error from `out` (for example, from a failing caller [`fmt::Display`]), returns an error with
+  /// [`std::io::ErrorKind::Other`].
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "html", feature = "std"))))]
+  pub fn render_io(
+    &self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut writer = crate::io::IoWriter::new(out);
+    let result = self
+      .render(diagnostic, inputs, &mut writer)
+      .map_err(|_| std::io::ErrorKind::Other);
+    writer.finish(result)
+  }
+}
+
+/// A [`fmt::Display`] wrapper returned by [`Html::display`].
+///
+/// Streams the HTML render directly into the formatter without allocating, so formatting can fail
+/// only if the formatter or a caller [`fmt::Display`] message returns an error.
+#[derive(Debug, Clone, Copy)]
+pub struct Rendered<'a> {
+  html: &'a Html,
+  diagnostic: &'a Diagnostic<'a>,
+  inputs: &'a [Input<'a>],
+}
+
+impl fmt::Display for Rendered<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.html.render(self.diagnostic, self.inputs, f)
+  }
 }
 
 /// One position a diagnostic named that this render can draw.

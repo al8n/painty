@@ -48,9 +48,10 @@ pub enum ColorCapability {
 ///
 /// Whether a terminal supports colour is an environment question, and an environment is the one
 /// thing a test cannot have an oracle for. So the decision is a pure function of this snapshot,
-/// and reading the real process is a separate, tiny step ([`Environment::from_process`]). That
-/// makes the *procedure* exhaustively testable — every combination of every input, against the
-/// order written down — while the part that cannot be tested is the part with no logic in it.
+/// and reading the real process is a separate, tiny step (`Environment::from_process`, enabled
+/// with the `std` feature). That makes the *procedure* exhaustively testable — every combination
+/// of every input, against the order written down — while the part that cannot be tested is the
+/// part with no logic in it.
 ///
 /// A borrowed view, so capturing it allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -130,6 +131,8 @@ impl<'a> Environment<'a> {
   ///
   /// The whole of painty's relationship with the process. It has no logic in it on purpose: every
   /// decision made from these values is in [`ColorChoice::resolve`], where it can be tested.
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
   #[must_use]
   pub fn from_process(
     stream: &impl std::io::IsTerminal,
@@ -196,15 +199,18 @@ impl<'a> Environment<'a> {
 ///
 /// Reading a variable allocates; the decision does not. Splitting them keeps the allocation at the
 /// edge, where a caller can hoist it out of a loop over many diagnostics.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "terminal", feature = "std"))))]
 #[derive(Debug, Clone, Default)]
 pub struct CapturedEnvironment {
-  no_color: Option<String>,
-  clicolor_force: Option<String>,
-  clicolor: Option<String>,
-  term: Option<String>,
-  colorterm: Option<String>,
+  no_color: Option<std::string::String>,
+  clicolor_force: Option<std::string::String>,
+  clicolor: Option<std::string::String>,
+  term: Option<std::string::String>,
+  colorterm: Option<std::string::String>,
 }
 
+#[cfg(feature = "std")]
 impl CapturedEnvironment {
   /// Reads `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM` and `COLORTERM`.
   #[must_use]

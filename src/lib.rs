@@ -1,12 +1,13 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-// The test harness is a `std` program whatever the crate under it is, so a `--no-default-features`
-// build still needs the crate to link it before `#[test]` can be expanded. Only under `cfg(test)`,
-// and only when the feature that would have brought it is off: nothing in `src/` may reach for it.
-#[cfg(all(test, not(feature = "std")))]
+#[cfg(all(not(feature = "std"), not(test), feature = "alloc"))]
+extern crate alloc as std;
+
+#[cfg(any(feature = "std", test))]
 extern crate std;
 
 mod diagnostic;
@@ -24,6 +25,8 @@ mod elide;
 mod escape;
 #[cfg(any(feature = "terminal", feature = "html"))]
 mod input;
+#[cfg(all(feature = "std", any(feature = "terminal", feature = "html")))]
+mod io;
 
 #[cfg(feature = "html")]
 #[cfg_attr(docsrs, doc(cfg(feature = "html")))]
@@ -41,8 +44,8 @@ pub use diagnostic::{Diagnostic, Label, Location, PathSegment, Severity, Span};
 #[cfg(any(feature = "terminal", feature = "html"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
 pub use input::Input;
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use source::LineIndexBuf;
 pub use source::{
   Line, LineBreak, LineIndex, LineIndexError, Lines, Position, Region, RegionLine, RegionLines,

@@ -141,7 +141,7 @@ impl Presentation for Miette {
   fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
     paint.frame_char(' ')?;
     paint.pad(gutter - digits(number))?;
-    paint.styled(Role::LineNumber, &number.to_string())?;
+    paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
     paint.styled(Role::Gutter, "│")?;
     paint.frame_char(' ')

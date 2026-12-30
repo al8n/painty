@@ -199,6 +199,13 @@ impl<'a> Painter<'a> {
     self.styled_with(role, |shown| fmt::Write::write_str(shown, text))
   }
 
+  /// Writes `number` in the style the palette gives `role` without heap allocation.
+  pub(super) fn styled_number(&mut self, role: Role, number: u64) -> fmt::Result {
+    self.styled_with(role, |shown| {
+      fmt::Write::write_fmt(shown, format_args!("{number}"))
+    })
+  }
+
   /// The same, for a row that is written rather than held.
   ///
   /// `body` receives the sanitizer, so what it writes is substituted exactly as a `&str` would be,
