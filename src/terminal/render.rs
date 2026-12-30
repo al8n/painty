@@ -1457,11 +1457,12 @@ impl<'a> Plan<'a> {
       {
         continue;
       }
-      let row = measure
-        .cells(anchor)
-        .place_marks(line_marks, measure.budget);
+      let cells = measure.cells(anchor);
+      let row = cells.place_marks(line_marks, measure.budget);
       let text = anchor.text();
       let line_start = anchor.span().start();
+      // `first_cell_offset` returns `None` when no covered cluster has a cell, so an opening
+      // covering only zero-width clusters has no visible cell to name in the margin.
       for mark in line_marks.iter() {
         let phrase = *mark.payload();
         if phrase.ends != Ends::Opens {
@@ -1473,14 +1474,23 @@ impl<'a> Plan<'a> {
         let placement = &mut placements[index];
         let covered = placement.opening.line().covered();
         let before = covered.start() - line_start;
-        let at_first_nonblank = u64::try_from(before)
-          .is_ok_and(|bytes| bytes <= measure.budget.bytes)
-          && text[..before].chars().all(char::is_whitespace)
-          && text[before..]
-            .chars()
-            .next()
-            .is_some_and(|first| !first.is_whitespace());
-        let drawn = !row.left_elided && mark.starts_in_window();
+        let seen = cells.first_cell_offset(before, measure.budget.bytes);
+        let at_first_nonblank = seen.is_some_and(|seen| {
+          u64::try_from(seen).is_ok_and(|bytes| bytes <= measure.budget.bytes)
+            && text[..seen]
+              .chars()
+              .all(|ch| ch.is_whitespace() || unicode_width::UnicodeWidthChar::width(ch) == Some(0))
+            && text[seen..]
+              .chars()
+              .next()
+              .is_some_and(|first| !first.is_whitespace())
+        });
+        let drawn = seen.is_some_and(|seen| {
+          !row.left_elided
+            && seen >= row.drawn_start
+            && seen < row.drawn_end
+            && mark.starts_in_window()
+        });
         placement.compact = style.opens_in_margin(Onset::new(drawn, at_first_nonblank));
       }
     }
