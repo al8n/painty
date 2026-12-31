@@ -757,7 +757,7 @@ pub(super) enum CaptureError {
 /// that ignores errors would leave this holding a **truncated** message that the render then draws
 /// as though it were whole. A diagnostic that silently drops the part its author wrote is the
 /// failure this crate exists to prevent, so the first refusal cause is recorded here and checked by
-/// [`finish`](Self::finish) before trusting `Display`'s return value.
+/// [`check_step`](Self::check_step) before trusting `Display`'s return value.
 pub(super) struct Captured<'a> {
   text: &'a mut String,
   /// The most this may ever hold, and — because the growth below is clamped to it — the most it

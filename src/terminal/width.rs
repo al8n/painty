@@ -5,6 +5,58 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{Line, Span};
 
+/// A validated distance between tab stops, clamped to `1..=LineCells::max_tab_width()`.
+///
+/// Constructing this type is the single place tab widths are clamped; every internal reader accepts
+/// `TabWidth` rather than a raw `u64`, so placing and writing cannot diverge and zero cannot reach
+/// `%`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TabWidth(u64);
+
+impl TabWidth {
+  /// Clamps a caller-supplied tab width into `1..=LineCells::max_tab_width()`.
+  #[inline]
+  pub(crate) const fn clamp(raw: u64) -> Self {
+    // What the clamp buys is a property of the NUMBER, and nothing else here says what the number
+    // has to be. Every other statement about the ceiling — this crate's and its tests' alike — is
+    // written in terms of the function that returns it, and `tab_width() <= max_tab_width()` is as
+    // true at `u64::MAX` as it is at 256: raise the ceiling and every one of them still holds while
+    // everything they were describing is gone. So the requirement is stated here, against a
+    // literal, where a wider ceiling has to argue with it rather than walk past it.
+    //
+    // Three things want the number small. One tab expands to `tab_width` writes in
+    // `write_expanded`, so a large ceiling is a hang rather than a wide tab. The column arithmetic
+    // adds it to a column, and `u64::MAX` panicked in `column_at` before this clamp existed. And
+    // it is converted to a `usize` where an expansion is measured, which is exact for anything
+    // under `u16::MAX` on every target, 16-bit included.
+    //
+    // The value itself is pinned in `tests::a_tab_width_is_bounded_at_both_ends`, which is where a
+    // deliberate change has to be made a second time.
+    const _: () = assert!(LineCells::max_tab_width() <= u16::MAX as u64);
+
+    let max = LineCells::max_tab_width();
+    if raw == 0 {
+      Self(1)
+    } else if raw > max {
+      Self(max)
+    } else {
+      Self(raw)
+    }
+  }
+
+  /// The default clamped tab width ([`LineCells::default_tab_width`]).
+  #[inline]
+  pub(crate) const fn default() -> Self {
+    Self::clamp(LineCells::default_tab_width())
+  }
+
+  /// Returns the clamped tab width in display cells (`1..=LineCells::max_tab_width()`).
+  #[inline]
+  pub(crate) const fn get(self) -> u64 {
+    self.0
+  }
+}
+
 /// One source line, measured in the cells a fixed-width terminal will give it.
 ///
 /// # Three units, and this is the third
@@ -80,7 +132,7 @@ use crate::{Line, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LineCells<'a> {
   line: Line<'a>,
-  tab_width: u64,
+  tab_width: TabWidth,
 }
 
 impl<'a> LineCells<'a> {
@@ -94,33 +146,13 @@ impl<'a> LineCells<'a> {
   #[inline]
   #[must_use]
   pub const fn new(line: Line<'a>, tab_width: u64) -> Self {
-    // What the clamp buys is a property of the NUMBER, and nothing else here says what the number
-    // has to be. Every other statement about the ceiling — this crate's and its tests' alike — is
-    // written in terms of the function that returns it, and `tab_width() <= max_tab_width()` is as
-    // true at `u64::MAX` as it is at 256: raise the ceiling and every one of them still holds while
-    // everything they were describing is gone. So the requirement is stated here, against a
-    // literal, where a wider ceiling has to argue with it rather than walk past it.
-    //
-    // Three things want the number small. One tab expands to `tab_width` writes in
-    // `write_expanded`, so a large ceiling is a hang rather than a wide tab. The column arithmetic
-    // adds it to a column, and `u64::MAX` panicked in `column_at` before this clamp existed. And
-    // it is converted to a `usize` where an expansion is measured, which is exact for anything
-    // under `u16::MAX` on every target, 16-bit included.
-    //
-    // The value itself is pinned in `tests::a_tab_width_is_bounded_at_both_ends`, which is where a
-    // deliberate change has to be made a second time.
-    const _: () = assert!(LineCells::max_tab_width() <= u16::MAX as u64);
+    Self::from_clamped(line, TabWidth::clamp(tab_width))
+  }
 
-    Self {
-      line,
-      tab_width: if tab_width == 0 {
-        1
-      } else if tab_width > Self::max_tab_width() {
-        Self::max_tab_width()
-      } else {
-        tab_width
-      },
-    }
+  /// Measures `line` against an already clamped [`TabWidth`].
+  #[inline]
+  pub(crate) const fn from_clamped(line: Line<'a>, tab_width: TabWidth) -> Self {
+    Self { line, tab_width }
   }
 
   /// The furthest apart tab stops may be placed.
@@ -158,7 +190,7 @@ impl<'a> LineCells<'a> {
   /// rendered geometry, which is what that rule widened to cover.
   #[inline]
   pub const fn tab_width(&self) -> u64 {
-    self.tab_width
+    self.tab_width.get()
   }
 
   /// Returns the 1-based display column where `offset`'s **placement unit** begins.
@@ -723,21 +755,8 @@ impl<'a> LineCells<'a> {
     start_column: u64,
   ) -> fmt::Result {
     let text = self.range(byte_start, byte_end);
-    let mut picture = [0; 4];
     for unit in Units::from_column(text, self.tab_width, start_column) {
-      let cluster = &text[unit.start..unit.end];
-      if cluster == "\t" {
-        for _ in 0..unit.cells {
-          out.advance(" ", 1)?;
-        }
-      } else if holds_a_control(cluster) {
-        for character in cluster.chars() {
-          let stand_in = control_picture(character).unwrap_or(character);
-          out.advance(stand_in.encode_utf8(&mut picture), 1)?;
-        }
-      } else {
-        out.advance(cluster, unit.cells)?;
-      }
+      write_unit(out, &text[unit.start..unit.end], unit.cells)?;
     }
     Ok(())
   }
@@ -1084,18 +1103,18 @@ struct Unit {
 
 struct Units<'a> {
   clusters: GraphemeIndices<'a>,
-  tab_width: u64,
+  tab_width: TabWidth,
   column: u64,
 }
 
 impl<'a> Units<'a> {
   /// The units of `text`, starting at display column 1.
-  fn new(text: &'a str, tab_width: u64) -> Self {
+  fn new(text: &'a str, tab_width: TabWidth) -> Self {
     Self::from_column(text, tab_width, 1)
   }
 
   /// The units of `text`, starting at 1-based display column `start_column`.
-  fn from_column(text: &'a str, tab_width: u64, start_column: u64) -> Self {
+  fn from_column(text: &'a str, tab_width: TabWidth, start_column: u64) -> Self {
     Self {
       clusters: text.grapheme_indices(true),
       tab_width,
@@ -1111,13 +1130,13 @@ impl<'a> Units<'a> {
 /// the exact width from `start_column` in O(1), and the width is monotonically non-decreasing.
 #[derive(Debug, Clone, Copy)]
 struct BackwardMeasure {
-  tab_width: u64,
+  tab_width: TabWidth,
   before_tab: u64,
   after_first_tab: Option<u64>,
 }
 
 impl BackwardMeasure {
-  const fn new(tab_width: u64) -> Self {
+  const fn new(tab_width: TabWidth) -> Self {
     Self {
       tab_width,
       before_tab: 0,
@@ -1125,7 +1144,7 @@ impl BackwardMeasure {
     }
   }
 
-  fn of_slice(slice: &str, tab_width: u64) -> Self {
+  fn of_slice(slice: &str, tab_width: TabWidth) -> Self {
     let mut state = Self::new(tab_width);
     let mut cursor = GraphemeCursor::new(slice.len(), slice.len(), true);
     let mut end = slice.len();
@@ -1171,7 +1190,7 @@ const fn is_regional_indicator(ch: char) -> bool {
   matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
 }
 
-fn has_cells(slice: &str, tab_width: u64) -> bool {
+fn has_cells(slice: &str, tab_width: TabWidth) -> bool {
   fits_within(slice, tab_width, 1, 0).is_none()
 }
 
@@ -1180,7 +1199,7 @@ fn focus_range_in<T>(
   safe_lo: usize,
   safe_hi: usize,
   mark: &Mark<T>,
-  tab_width: u64,
+  tab_width: TabWidth,
 ) -> (usize, usize) {
   let lo = mark.within.start.clamp(safe_lo, safe_hi) - safe_lo;
   let hi = mark.within.end.clamp(safe_lo, safe_hi) - safe_lo;
@@ -1264,7 +1283,7 @@ fn cluster_end_at(safe: &str, pos: usize) -> usize {
   }
 }
 
-fn fits_within(slice: &str, tab_width: u64, start_column: u64, limit: u64) -> Option<u64> {
+fn fits_within(slice: &str, tab_width: TabWidth, start_column: u64, limit: u64) -> Option<u64> {
   let mut drawn = 0u64;
   for unit in Units::from_column(slice, tab_width, start_column) {
     if limit - drawn < unit.cells {
@@ -1296,7 +1315,13 @@ fn extend_left(
   start
 }
 
-fn extend_right(safe: &str, from: usize, tab_width: u64, start_column: u64, limit: u64) -> usize {
+fn extend_right(
+  safe: &str,
+  from: usize,
+  tab_width: TabWidth,
+  start_column: u64,
+  limit: u64,
+) -> usize {
   let mut drawn = 0u64;
   let mut end = from;
   for unit in Units::from_column(&safe[from..], tab_width, start_column) {
@@ -1307,6 +1332,51 @@ fn extend_right(safe: &str, from: usize, tab_width: u64, start_column: u64, limi
     end = from + unit.end;
   }
   end
+}
+
+/// One measured grapheme cluster from [`units_from`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExpandedUnit<'a> {
+  pub(super) start: usize,
+  pub(super) end: usize,
+  pub(super) cluster: &'a str,
+  pub(super) column: u64,
+  pub(super) cells: u64,
+}
+
+/// Walks the grapheme clusters of `text` starting at 1-based `start_column`, measuring tabs against
+/// `tab_width` and control characters at one cell each.
+pub(super) fn units_from(
+  text: &str,
+  tab_width: TabWidth,
+  start_column: u64,
+) -> impl Iterator<Item = ExpandedUnit<'_>> {
+  Units::from_column(text, tab_width, start_column).map(move |unit| ExpandedUnit {
+    start: unit.start,
+    end: unit.end,
+    cluster: &text[unit.start..unit.end],
+    column: unit.column,
+    cells: unit.cells,
+  })
+}
+
+/// Writes one measured grapheme cluster onto `out`, expanding tabs and substituting control
+/// characters with visible stand-ins.
+pub(super) fn write_unit(out: &mut impl Advances, cluster: &str, cells: u64) -> fmt::Result {
+  let mut picture = [0; 4];
+  if cluster == "\t" {
+    for _ in 0..cells {
+      out.advance(" ", 1)?;
+    }
+  } else if holds_a_control(cluster) {
+    for character in cluster.chars() {
+      let stand_in = control_picture(character).unwrap_or(character);
+      out.advance(stand_in.encode_utf8(&mut picture), 1)?;
+    }
+  } else {
+    out.advance(cluster, cells)?;
+  }
+  Ok(())
 }
 
 /// The placement units of a fragment that is already being drawn, and the cells each occupies.
@@ -1336,7 +1406,7 @@ fn extend_right(safe: &str, from: usize, tab_width: u64, start_column: u64, limi
 /// `no_row_of_a_render_carries_a_tab` is what says the precondition holds, over every style and
 /// every case in the corpus.
 pub(super) fn measured(text: &str) -> impl Iterator<Item = (&str, u64)> {
-  Units::new(text, 1).map(move |unit| (&text[unit.start..unit.end], unit.cells))
+  Units::new(text, TabWidth::clamp(1)).map(move |unit| (&text[unit.start..unit.end], unit.cells))
 }
 
 /// How many cells `text` occupies, for the tests that need the number and not the units.
@@ -1438,8 +1508,9 @@ pub(super) fn holds_a_control(cluster: &str) -> bool {
 
 /// The next tab stop at or after `column`, counting from zero.
 #[inline]
-const fn next_stop(column: u64, tab_width: u64) -> u64 {
-  column + (tab_width - column % tab_width)
+const fn next_stop(column: u64, tab_width: TabWidth) -> u64 {
+  let width = tab_width.get();
+  column + (width - column % width)
 }
 
 /// The cells `text` occupies, ignoring tabs.
