@@ -1834,3 +1834,256 @@ fn a_suggestion_past_max_edits_is_message_alone() {
     "over-limit HTML suggestion must draw message alone:\n{html_over}"
   );
 }
+
+#[test]
+fn first_inserted_cell_stands_in_the_window() {
+  // Exact boundary case: `"abcd"`, `4..4 -> "X"`, width 4.
+  // The old line fits in 4 cells without elision, while the new row (`"abcdX"`) is 5 cells;
+  // the window shifts right so `X` (and its `+` marker) stands inside the 4-cell window.
+  let inputs = [Input::new(Source::new("abcd")).with_origin("x.txt")];
+  let edits = [Edit::new(0, Span::empty(4), "X")];
+  let suggestions = [Suggestion::new("append X", &edits)];
+  let diag = plain_diag(&suggestions);
+
+  for (name, term) in [
+    ("rustc", Terminal::plain().like_rustc().with_width(4)),
+    ("miette", Terminal::plain().like_miette().with_width(4)),
+    ("ariadne", Terminal::plain().like_ariadne().with_width(4)),
+    ("codespan", Terminal::plain().like_codespan().with_width(4)),
+  ] {
+    let mut out = String::new();
+    term.render(&diag, &inputs, &mut out).expect("render");
+    assert!(
+      out.contains("…cdX") && out.contains("   +"),
+      "{name} hid the inserted cell at width 4:\n{out}"
+    );
+  }
+
+  #[cfg(feature = "svg")]
+  {
+    let mut svg = String::new();
+    Terminal::plain()
+      .with_width(4)
+      .render_svg(&diag, &inputs, &mut svg)
+      .expect("svg render");
+    assert!(
+      svg.contains("…") && svg.contains(">X<") && svg.contains(">+<"),
+      "SVG hid the inserted cell at width 4:\n{svg}"
+    );
+  }
+
+  // Zero-cell insertion (combining mark alone) does not move the window.
+  let zw_edits = [Edit::new(0, Span::empty(4), "\u{200b}")];
+  let zw_suggestions = [Suggestion::new("zero-width", &zw_edits)];
+  let zw_diag = plain_diag(&zw_suggestions);
+  let mut zw_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&zw_diag, &inputs, &mut zw_out)
+    .expect("zero-width render");
+  assert!(
+    zw_out.contains("1 | abcd"),
+    "zero-cell insertion should not shift the window:\n{zw_out}"
+  );
+
+  // Insertion at end, one before end, and middle of lines of `width - 1`, `width`, and
+  // `width + 1` cells (tested across widths 4 and 6).
+  for width in [4u64, 6u64] {
+    let w = usize::try_from(width).unwrap();
+    for len in [w - 1, w, w + 1] {
+      let line: String = (0..len)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .collect();
+      let case_inputs = [Input::new(Source::new(&line)).with_origin("w.txt")];
+      for &pos in &[len / 2, len.saturating_sub(1), len] {
+        // Form A: single-line insertion.
+        let ins_edits = [Edit::new(0, Span::empty(pos), "Z")];
+        let ins_sugg = [Suggestion::new("insert Z", &ins_edits)];
+        let ins_diag = plain_diag(&ins_sugg);
+        let mut ins_out = String::new();
+        Terminal::plain()
+          .with_width(width)
+          .render(&ins_diag, &case_inputs, &mut ins_out)
+          .expect("form A render");
+        assert!(
+          ins_out.contains('Z') && ins_out.contains('+'),
+          "Form A (width={width}, len={len}, pos={pos}) hid `Z`/`+`:\n{ins_out}"
+        );
+
+        // Form C: multi-line replacement whose first new row inserts `Z` at `pos`.
+        let rep_edits = [Edit::new(0, Span::empty(pos), "Z\nsecond")];
+        let rep_sugg = [Suggestion::new("insert two lines", &rep_edits)];
+        let rep_diag = plain_diag(&rep_sugg);
+        let mut rep_out = String::new();
+        Terminal::plain()
+          .with_width(width)
+          .render(&rep_diag, &case_inputs, &mut rep_out)
+          .expect("form C render");
+        let first_added = rep_out
+          .lines()
+          .find(|line| line.contains("1 + "))
+          .expect("Form C first added row");
+        assert!(
+          first_added.contains('Z'),
+          "Form C first new row (width={width}, len={len}, pos={pos}) hid `Z`:\n{rep_out}"
+        );
+      }
+    }
+  }
+
+  // Wide character at the border:
+  // 1) 2-cell wide char inserted at the end of a 4-cell line at width 4 (`…d界` = 4 cells, `++`).
+  let wide_edits = [Edit::new(0, Span::empty(4), "界")];
+  let wide_sugg = [Suggestion::new("append wide", &wide_edits)];
+  let wide_diag = plain_diag(&wide_sugg);
+  let mut wide_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&wide_diag, &inputs, &mut wide_out)
+    .expect("wide end render");
+  assert!(
+    wide_out.contains("…d界") && wide_out.contains("  ++"),
+    "wide char inserted at end of width-4 row must appear:\n{wide_out}"
+  );
+
+  // 2) Wide char sitting right on the left border of the source prefix (`"ab界"` = 4 cells,
+  //    inserting `"X"` at end under width 4 -> `"…界X"` = 4 cells, `"   +"`).
+  let wide_prefix = [Input::new(Source::new("ab界")).with_origin("w.txt")];
+  let wide_prefix_edits = [Edit::new(0, Span::empty("ab界".len()), "X")];
+  let wide_prefix_sugg = [Suggestion::new("after wide", &wide_prefix_edits)];
+  let wide_prefix_diag = plain_diag(&wide_prefix_sugg);
+  let mut wide_prefix_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&wide_prefix_diag, &wide_prefix, &mut wide_prefix_out)
+    .expect("wide prefix border render");
+  assert!(
+    wide_prefix_out.contains("…界X") && wide_prefix_out.contains("   +"),
+    "wide char at left border must leave room for inserted `X`:\n{wide_prefix_out}"
+  );
+
+  // 3) Wide char inserted at end of `"ab界"` under width 3 (`…界` = 3 cells, ` ++`).
+  let wide_at_3_edits = [Edit::new(0, Span::empty("ab界".len()), "漢")];
+  let wide_at_3_sugg = [Suggestion::new("append wide 3", &wide_at_3_edits)];
+  let wide_at_3_diag = plain_diag(&wide_at_3_sugg);
+  let mut wide_at_3_out = String::new();
+  Terminal::plain()
+    .with_width(3)
+    .render(&wide_at_3_diag, &wide_prefix, &mut wide_at_3_out)
+    .expect("wide at width 3 render");
+  assert!(
+    wide_at_3_out.contains("…漢") && wide_at_3_out.contains(" ++"),
+    "wide char inserted at width 3 must stand in window:\n{wide_at_3_out}"
+  );
+
+  // 4) Tab shrinkage at the left border (`"a\tb\t"`, `4..4 -> "X"`, width 8, tab_width 4):
+  //    at cut 0 (`start_col = 1`), the old line fits unelided in 8 cells (`a`(1), `\t`(2..=4),
+  //    `b`(5), `\t`(6..=8)) while the new row is 9 cells, triggering `shift_window_for_first_insertion`.
+  //    At `cut = 1` (`"…\tb\tX"`), `…`(1), `\t`(2..=4), `b`(5), `\t`(6..=8), `X`(9) still overflows;
+  //    at `cut = 2` (`"…b\tX"`), `…`(1), `b`(2), `\t`(3..=4), `X`(5) shrinks the second tab and
+  //    fits cleanly in 5 <= 8 cells (`"…b  X"`, `"    +"`).
+  let tab_inputs = [Input::new(Source::new("a\tb\t")).with_origin("tab.txt")];
+  let tab_edits = [Edit::new(0, Span::empty(4), "X")];
+  let tab_sugg = [Suggestion::new("after tab", &tab_edits)];
+  let tab_diag = plain_diag(&tab_sugg);
+  let mut tab_out = String::new();
+  Terminal::plain()
+    .with_width(8)
+    .render(&tab_diag, &tab_inputs, &mut tab_out)
+    .expect("tab border render");
+  assert!(
+    tab_out.contains("1 | …b  X\n") && tab_out.contains("  |     +\n"),
+    "tab border cut should keep minimal shift `…b  X`:\n{tab_out}"
+  );
+
+  // Also test `"aaaa\t"` `5..5 -> "X"` at width 5 (old line = 8 cells, elides to `"…aa X"`):
+  // at `cut = 2` (`"…aa\tX"`), `…`(1), `a`(2), `a`(3), `\t`(4), `X`(5) fits in 5 cells because
+  // the tab starts at column 4 and shrinks to 1 space.
+  let tab5_inputs = [Input::new(Source::new("aaaa\t")).with_origin("tab5.txt")];
+  let tab5_edits = [Edit::new(0, Span::empty(5), "X")];
+  let tab5_sugg = [Suggestion::new("after tab 5", &tab5_edits)];
+  let tab5_diag = plain_diag(&tab5_sugg);
+  let mut tab5_out = String::new();
+  Terminal::plain()
+    .with_width(5)
+    .render(&tab5_diag, &tab5_inputs, &mut tab5_out)
+    .expect("tab5 border render");
+  assert!(
+    tab5_out.contains("1 | …aa X\n") && tab5_out.contains("  |     +\n"),
+    "tab5 border cut should keep minimal shift `…aa X`:\n{tab5_out}"
+  );
+
+  // 5) Multi-edit hunk whose first edit inserts zero cells (a deletion at `0..1 -> ""` paired
+  //    with a trailing insertion at `4..4 -> "XY"` on `"abcd"` at width 4): the first edit puts
+  //    in no cells, so the Form C `+` row keeps the old-line window without shifting left.
+  let multi_edits = [
+    Edit::new(0, Span::new(0, 1), ""),
+    Edit::new(0, Span::empty(4), "XY"),
+  ];
+  let multi_sugg = [Suggestion::new("drop head, append tail", &multi_edits)];
+  let multi_diag = plain_diag(&multi_sugg);
+  let mut multi_out = String::new();
+  Terminal::plain()
+    .with_width(4)
+    .render(&multi_diag, &inputs, &mut multi_out)
+    .expect("multi-edit render");
+  assert!(
+    multi_out.contains("1 + bcd…\n"),
+    "multi-edit hunk whose first edit inserts zero cells must not shift the window:\n{multi_out}"
+  );
+}
+
+#[test]
+fn seeded_random_single_insertion_always_draws_plus() {
+  struct Rng(u64);
+  impl Rng {
+    fn next(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+    fn range(&mut self, upper: usize) -> usize {
+      usize::try_from(self.next() % u64::try_from(upper).unwrap()).unwrap()
+    }
+  }
+
+  let pieces = ["a", "b", "c", "1", " ", "\t", "界", "漢", "é", "a\u{301}"];
+  let insertions = ["X", "YZ", "hello", "界", "界Z", "ab", "!"];
+  let mut rng = Rng(0x2026_1231_5057_0001);
+
+  for case in 0..400 {
+    let piece_count = rng.range(35);
+    let mut line = String::new();
+    let mut boundaries = vec![0usize];
+    for _ in 0..piece_count {
+      line.push_str(pieces[rng.range(pieces.len())]);
+      boundaries.push(line.len());
+    }
+    let pos = boundaries[rng.range(boundaries.len())];
+    let repl = insertions[rng.range(insertions.len())];
+    let first_is_wide = repl.starts_with('界');
+    // Ensure width has room for leading `…`, the first inserted unit, and optional trailing `…`.
+    let min_width: u64 = if first_is_wide { 4 } else { 3 };
+    let width = min_width + u64::try_from(rng.range(24)).unwrap();
+
+    let inputs = [Input::new(Source::new(&line)).with_origin("rand.txt")];
+    let edits = [Edit::new(0, Span::empty(pos), repl)];
+    let suggestions = [Suggestion::new("insert", &edits)];
+    let diag = plain_diag(&suggestions);
+
+    let mut out = String::new();
+    Terminal::plain()
+      .with_width(width)
+      .render(&diag, &inputs, &mut out)
+      .expect("seeded render");
+    let has_plus = out
+      .lines()
+      .any(|row| row.starts_with("  | ") && row.contains('+'));
+    assert!(
+      has_plus,
+      "case {case} (width={width}, pos={pos}, repl={repl:?}, line={line:?}) had no `+` marker:\n{out}"
+    );
+  }
+}

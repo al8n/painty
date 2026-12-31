@@ -41,16 +41,23 @@ pub trait Highlight: Sync + RefUnwindSafe {
   /// The run that holds the byte `from`, or else the first that begins after it on `line`;
   /// `None` when nothing from `from` to the end of `line` has a colour.
   ///
-  /// Offsets are bytes of the input, as everywhere.
+  /// Offsets are bytes of the input, as everywhere. A renderer may ask for the same place more
+  /// than once (for example, SVG walks rows once to measure and once to draw), and each call for
+  /// the same `(line, from)` must return the same answer; the per-row call bound applies to each
+  /// pass. `from` is the next byte that still needs a colour and may lie past the previous run's
+  /// end when that run ended mid-character or mid-cluster, because the renderer colours the whole
+  /// unit and never asks again for bytes already coloured. The terminal styles and SVG colour by
+  /// grapheme cluster, whereas HTML colours by Unicode scalar value (character).
   fn run(&self, line: Line<'_>, from: usize) -> Option<SyntaxRun>;
 }
 
 /// Bounded pull cursor over a [`Highlight`] for one drawn byte range `drawn_start..drawn_end` of
 /// `line`.
 ///
-/// Enforces the progress law (`end > from` and `start < end`): any violation or run starting at or
-/// past `drawn_end` terminates querying for the remainder of the row, bounding calls to at most
-/// `(drawn_end - drawn_start) + 1`.
+/// Enforces the progress law (`end > from`): any run with `end <= from` or starting at or past
+/// `drawn_end` terminates querying for the remainder of the row, while an empty run whose `end`
+/// lies strictly after `from` advances `from` to `end` and continues, bounding calls per pass to
+/// at most `(drawn_end - drawn_start) + 1`.
 #[cfg(any(feature = "terminal", feature = "html"))]
 pub(crate) struct RunCursor<'a> {
   highlight: Option<&'a dyn Highlight>,
@@ -81,39 +88,42 @@ impl<'a> RunCursor<'a> {
     }
   }
 
-  /// Pulls the next valid run at or after `self.from`, or marks the cursor done.
+  /// Pulls the next valid run with bytes to colour at or after `self.from`, or marks the cursor
+  /// done.
   fn pull(&mut self) {
-    if self.done || self.from >= self.drawn_end {
-      self.done = true;
-      self.current = None;
-      return;
+    loop {
+      if self.done || self.from >= self.drawn_end {
+        self.done = true;
+        self.current = None;
+        return;
+      }
+      let Some(highlight) = self.highlight else {
+        self.done = true;
+        self.current = None;
+        return;
+      };
+      let Some(run) = highlight.run(self.line, self.from) else {
+        self.done = true;
+        self.current = None;
+        return;
+      };
+      let span = run.span();
+      // Only `end <= from` (no forward progress) and `start >= drawn_end` (past the drawn window)
+      // end querying. An empty run with `end > from` obeys the progress law, so advance to `end`
+      // and ask again.
+      if span.end() <= self.from || span.start() >= self.drawn_end {
+        self.done = true;
+        self.current = None;
+        return;
+      }
+      let start = span.start().max(self.from);
+      let end = span.end().min(self.drawn_end);
+      self.from = end;
+      if start < end {
+        self.current = Some((start, end, run.syntax()));
+        return;
+      }
     }
-    let Some(highlight) = self.highlight else {
-      self.done = true;
-      self.current = None;
-      return;
-    };
-    let Some(run) = highlight.run(self.line, self.from) else {
-      self.done = true;
-      self.current = None;
-      return;
-    };
-    let span = run.span();
-    // Enforce the law: the run must be non-empty and end strictly after `self.from`.
-    if span.is_empty() || span.end() <= self.from || span.start() >= self.drawn_end {
-      self.done = true;
-      self.current = None;
-      return;
-    }
-    let start = span.start().max(self.from);
-    let end = span.end().min(self.drawn_end);
-    if start >= end {
-      self.done = true;
-      self.current = None;
-      return;
-    }
-    self.from = end;
-    self.current = Some((start, end, run.syntax()));
   }
 
   /// Ensures `self.current` either covers `byte`, starts strictly after `byte`, or is `None`.
