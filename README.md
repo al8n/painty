@@ -109,7 +109,9 @@ once and pass it to `Source::with_index` so every lookup binary-searches the lin
 
 With the `terminal` feature, `Terminal::render` writes a diagnostic against the inputs its locations
 point into. `Terminal::plain()` draws in the `rustc` style with no colour, a 140-cell window on
-long lines (`with_width`), and configurable surrounding context (`with_context_lines`).
+long lines (`with_width`), and configurable surrounding context (`with_context_lines`). A
+suggestion row uses the same horizontal window as its original source line, so a long insertion near
+or past the right edge of a narrow window can be cut.
 
 ```rust
 # #[cfg(feature = "terminal")] {

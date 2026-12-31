@@ -1896,10 +1896,7 @@ impl SuggestionEmitter<'_> {
   }
 
   fn emit_new_row(&mut self, paint: &mut Painter<'_>, spec: NewRowSpec<'_>) -> fmt::Result {
-    let width = self.measure.budget.cells;
-    let byte_cap = usize::try_from(self.measure.budget.bytes).unwrap_or(usize::MAX);
-
-    let (mut left_elided, mut cut_abs) = if spec.is_first_line {
+    let (left_elided, cut_abs) = if spec.is_first_line {
       let first_line = spec.hunk.first_line();
       let first_window = self.place_line(spec.hunk, first_line);
       (
@@ -1911,55 +1908,37 @@ impl SuggestionEmitter<'_> {
       (false, None)
     };
 
-    let (mut draw_left_elided, mut right_elided, mut content_limit) = measure_new_row_window(
-      spec.row,
-      left_elided,
-      cut_abs,
-      self.measure.tab_width,
-      width,
-      byte_cap,
-    );
+    let width = self.measure.budget.cells;
+    let byte_cap = usize::try_from(self.measure.budget.bytes).unwrap_or(usize::MAX);
+    let prefix_cells = u64::from(left_elided);
 
-    // For Form A and the first new row of Form C, ensure the first visible cell inserted by the
-    // hunk's first edit stands inside the window whenever `width` has room for at least one cell
-    // and `…` (`width >= 2`). An insertion of zero cells does not move the window.
-    if spec.is_first_line
-      && width >= 2
-      && let Some(first_edit) = spec.hunk.first_edit()
-      && first_edit_inserts_cells_on_first_row(first_edit, self.measure.tab_width)
-    {
-      let start_col = if draw_left_elided { 2 } else { 1 };
-      let visible = first_changed_cell_fits(
-        spec.row,
-        NewRowWindow {
-          cut_abs,
-          tab_width: self.measure.tab_width,
-          start_col,
-          content_limit,
-          byte_cap,
-        },
-      );
-      if !visible
-        && let Some((shifted_left, shifted_cut)) = shift_window_for_first_insertion(
-          spec.row,
-          spec.hunk.first_line(),
-          self.measure.tab_width,
-          width,
-          byte_cap,
-        )
-      {
-        left_elided = shifted_left;
-        cut_abs = shifted_cut;
-        (draw_left_elided, right_elided, content_limit) = measure_new_row_window(
-          spec.row,
-          left_elided,
-          cut_abs,
-          self.measure.tab_width,
-          width,
-          byte_cap,
-        );
+    let mut fits = true;
+    let mut drawn_cells = prefix_cells;
+    let mut col = if left_elided { 2u64 } else { 1u64 };
+    let mut examined_bytes = 0usize;
+    'fit: for (text, _changed) in trimmed_new_segments(spec.row, cut_abs) {
+      if text.len() > byte_cap.saturating_sub(examined_bytes) {
+        fits = false;
+        break;
+      }
+      examined_bytes += text.len();
+      for unit in units_from(text, self.measure.tab_width, col) {
+        if width.saturating_sub(drawn_cells) < unit.cells {
+          fits = false;
+          break 'fit;
+        }
+        drawn_cells += unit.cells;
+        col = unit.column + unit.cells;
       }
     }
+
+    let (draw_left_elided, right_elided, content_limit) = if fits {
+      (left_elided, false, width.saturating_sub(prefix_cells))
+    } else if width <= 1 {
+      (false, true, 0)
+    } else {
+      (left_elided, true, width.saturating_sub(prefix_cells + 1))
+    };
 
     let window = NewRowWindow {
       cut_abs,
@@ -2035,211 +2014,6 @@ impl SuggestionEmitter<'_> {
       write_marker_run(paint, Role::Insertion, '+', pending_marks)?;
     }
     paint.newline()
-  }
-}
-
-/// Computes `(draw_left_elided, right_elided, content_limit)` for a new suggestion row starting
-/// at `(left_elided, cut_abs)` within `width` cells and `byte_cap` examined bytes.
-fn measure_new_row_window(
-  row: suggest::NewRow<'_>,
-  left_elided: bool,
-  cut_abs: Option<usize>,
-  tab_width: TabWidth,
-  width: u64,
-  byte_cap: usize,
-) -> (bool, bool, u64) {
-  let prefix_cells = u64::from(left_elided);
-  let mut fits = true;
-  let mut drawn_cells = prefix_cells;
-  let mut col = if left_elided { 2u64 } else { 1u64 };
-  let mut examined_bytes = 0usize;
-  'fit: for (text, _changed) in trimmed_new_segments(row, cut_abs) {
-    if text.len() > byte_cap.saturating_sub(examined_bytes) {
-      fits = false;
-      break;
-    }
-    examined_bytes += text.len();
-    for unit in units_from(text, tab_width, col) {
-      if width.saturating_sub(drawn_cells) < unit.cells {
-        fits = false;
-        break 'fit;
-      }
-      drawn_cells += unit.cells;
-      col = unit.column + unit.cells;
-    }
-  }
-
-  if fits {
-    (left_elided, false, width.saturating_sub(prefix_cells))
-  } else if width <= 1 {
-    (false, true, 0)
-  } else {
-    (left_elided, true, width.saturating_sub(prefix_cells + 1))
-  }
-}
-
-/// Returns whether the hunk's first edit inserts at least one visible cell (`cells > 0`) before
-/// any line break in its replacement text.
-fn first_edit_inserts_cells_on_first_row(edit: crate::Edit<'_>, tab_width: TabWidth) -> bool {
-  let repl = edit.replacement();
-  let first_part = repl
-    .find(['\n', '\r'])
-    .map_or(repl, |break_at| &repl[..break_at]);
-  units_from(first_part, tab_width, 1).any(|unit| unit.cells > 0)
-}
-
-/// Returns whether the hunk's first changed segment has at least one unit with `cells > 0`
-/// emitted within `window`.
-fn first_changed_cell_fits(row: suggest::NewRow<'_>, window: NewRowWindow) -> bool {
-  let mut col = window.start_col;
-  let mut emitted_cells = 0u64;
-  let mut emitted_bytes = 0usize;
-
-  for (text, changed) in trimmed_new_segments(row, window.cut_abs) {
-    let rem_bytes = window.byte_cap.saturating_sub(emitted_bytes);
-    if rem_bytes == 0 {
-      break;
-    }
-    let (slice, byte_cut) = if text.len() <= rem_bytes {
-      (text, false)
-    } else {
-      let mut end = rem_bytes;
-      while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-      }
-      (&text[..end], true)
-    };
-    for unit in units_from(slice, window.tab_width, col) {
-      if byte_cut && unit.end == slice.len() {
-        return false;
-      }
-      if window.content_limit.saturating_sub(emitted_cells) < unit.cells {
-        return false;
-      }
-      if changed && unit.cells > 0 {
-        return true;
-      }
-      emitted_cells += unit.cells;
-      col = unit.column + unit.cells;
-    }
-    if changed {
-      return false;
-    }
-    emitted_bytes += slice.len();
-    if byte_cut {
-      break;
-    }
-  }
-  false
-}
-
-/// Shifts the left window cut on `first_line` forward so the first visible cell inserted by the
-/// hunk's first edit fits inside `width`, returning the minimal left cut (`Some((left_elided,
-/// cut_abs))`) that makes the insertion visible.
-fn shift_window_for_first_insertion(
-  row: suggest::NewRow<'_>,
-  first_line: Line<'_>,
-  tab_width: TabWidth,
-  width: u64,
-  byte_cap: usize,
-) -> Option<(bool, Option<usize>)> {
-  // Find the unchanged source prefix on `first_line` preceding the first changed segment.
-  let mut prefix_start: Option<usize> = None;
-  let mut prefix_text: Option<&str> = None;
-  let mut saw_edit = false;
-  for segment in row.segments() {
-    match segment.origin {
-      suggest::PieceOrigin::Source { start } => {
-        if prefix_text.is_none() {
-          prefix_start = Some(start);
-          prefix_text = Some(segment.text);
-        }
-      }
-      suggest::PieceOrigin::Edit { .. } => {
-        saw_edit = true;
-        break;
-      }
-    }
-  }
-  if !saw_edit {
-    return None;
-  }
-  let (Some(src_start), Some(prefix)) = (prefix_start, prefix_text) else {
-    return None;
-  };
-  if prefix.is_empty() {
-    return None;
-  }
-  let line_start = first_line.span().start();
-  let line_end = first_line.span().end();
-  if src_start < line_start || src_start + prefix.len() > line_end {
-    return None;
-  }
-
-  // Bound work to the last `byte_cap` bytes of `prefix` before the edit so even a multi-megabyte
-  // line stays within the row's byte budget.
-  let scan_start = if prefix.len() > byte_cap {
-    let mut lo = prefix.len() - byte_cap;
-    while lo < prefix.len() && !prefix.is_char_boundary(lo) {
-      lo += 1;
-    }
-    lo
-  } else {
-    0
-  };
-  let tail = &prefix[scan_start..];
-  let tail_abs = src_start + scan_start;
-
-  // Walk unit boundaries of `tail` using a column-independent lower bound per unit (`1` for a
-  // tab, whose actual width depends on column and can shrink at later cuts) so no cut that can
-  // actually fit inside `width` is ever skipped. The first candidate left-to-right where the
-  // edit's first visible cell fits preserves as much left context as possible.
-  let min_unit_cells = |cluster: &str, cells: u64| if cluster == "\t" { 1 } else { cells };
-  let total_min_cells: u64 = units_from(tail, tab_width, 2)
-    .map(|u| min_unit_cells(u.cluster, u.cells))
-    .sum();
-  let mut remaining_min_cells = total_min_cells;
-  let mut prev_has_cells = scan_start > 0;
-  for unit in units_from(tail, tab_width, 2) {
-    if remaining_min_cells <= width {
-      let cut = tail_abs + unit.start;
-      let left_elided = prev_has_cells;
-      let (draw_left, _right, limit) =
-        measure_new_row_window(row, left_elided, Some(cut), tab_width, width, byte_cap);
-      let candidate = NewRowWindow {
-        cut_abs: Some(cut),
-        tab_width,
-        start_col: if draw_left { 2 } else { 1 },
-        content_limit: limit,
-        byte_cap,
-      };
-      if first_changed_cell_fits(row, candidate) {
-        return Some((left_elided, Some(cut)));
-      }
-    }
-    if unit.cells > 0 {
-      prev_has_cells = true;
-    }
-    remaining_min_cells =
-      remaining_min_cells.saturating_sub(min_unit_cells(unit.cluster, unit.cells));
-  }
-
-  // Fallback: cut right at the end of `prefix` so the edit begins immediately after `…`.
-  let cut = src_start + prefix.len();
-  let left_elided = prev_has_cells;
-  let (draw_left, _right, limit) =
-    measure_new_row_window(row, left_elided, Some(cut), tab_width, width, byte_cap);
-  let candidate = NewRowWindow {
-    cut_abs: Some(cut),
-    tab_width,
-    start_col: if draw_left { 2 } else { 1 },
-    content_limit: limit,
-    byte_cap,
-  };
-  if first_changed_cell_fits(row, candidate) {
-    Some((left_elided, Some(cut)))
-  } else {
-    None
   }
 }
 

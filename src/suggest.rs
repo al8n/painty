@@ -255,17 +255,6 @@ mod rows {
       self.first_line
     }
 
-    /// Returns the hunk's first edit in canonical order, if any.
-    #[cfg(feature = "terminal")]
-    #[inline]
-    pub(crate) const fn first_edit(&self) -> Option<Edit<'a>> {
-      if self.edit_count > 0 {
-        Some(self.edits[self.first_edit])
-      } else {
-        None
-      }
-    }
-
     /// Visits every edit belonging to this hunk in canonical order.
     #[cfg(feature = "terminal")]
     pub(crate) fn for_each_edit(&self, mut visit: impl FnMut(Edit<'a>)) {
