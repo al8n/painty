@@ -113,9 +113,10 @@ use syn::{
 /// [`the_file_list_is_the_whole_crate`] walks `src/` and checks it. `src/tokora.rs` is here whether
 /// or not its feature is on: `include_str!` reads the disk, not the build, which is what keeps the
 /// adapter under the same censuses as everything else.
-const CRATE: [(&str, &str); 34] = [
+const CRATE: [(&str, &str); 35] = [
   ("src/lib.rs", include_str!("../src/lib.rs")),
   ("src/elide/mod.rs", include_str!("../src/elide/mod.rs")),
+  ("src/highlight.rs", include_str!("../src/highlight.rs")),
   ("src/input.rs", include_str!("../src/input.rs")),
   ("src/io.rs", include_str!("../src/io.rs")),
   ("src/link.rs", include_str!("../src/link.rs")),
@@ -866,6 +867,12 @@ fn pin<'a>(_witness: &'a ()) {
     // against one another, and a `usize` among two `u64`s is the seam the pin above warns about.
     #[cfg(feature = "svg")]
     let _: fn() -> Ordinal = Terminal::<Theme>::max_svg_message_bytes;
+  }
+
+  #[cfg(any(feature = "terminal", feature = "html"))]
+  {
+    use painty::{Highlight, SyntaxRun};
+    let _: fn(&(dyn Highlight + 'a), Line<'_>, Count) -> Option<SyntaxRun> = Highlight::run;
   }
 
   #[cfg(feature = "html")]

@@ -1,4 +1,4 @@
-use super::{Ansi16, Color, Palette, Role, Style, Theme};
+use super::{Ansi16, Color, Palette, Role, Style, Syntax, Theme};
 use crate::Severity;
 
 /// Every role a theme has to answer for.
@@ -6,7 +6,7 @@ use crate::Severity;
 /// Written out rather than derived, so that adding a role to `Role` does not silently leave it
 /// untested — `Theme`'s own matches are exhaustive in-crate, so the compiler already forces a
 /// decision there, and this forces the decision to be exercised.
-const ROLES: [Role; 13] = [
+const ROLES: [Role; 25] = [
   Role::Severity(Severity::Error),
   Role::Severity(Severity::Warning),
   Role::Severity(Severity::Advice),
@@ -20,6 +20,18 @@ const ROLES: [Role; 13] = [
   Role::Insertion,
   Role::Deletion,
   Role::Code,
+  Role::Syntax(Syntax::Keyword),
+  Role::Syntax(Syntax::Type),
+  Role::Syntax(Syntax::Function),
+  Role::Syntax(Syntax::Variable),
+  Role::Syntax(Syntax::Property),
+  Role::Syntax(Syntax::Constant),
+  Role::Syntax(Syntax::Attribute),
+  Role::Syntax(Syntax::String),
+  Role::Syntax(Syntax::Number),
+  Role::Syntax(Syntax::Comment),
+  Role::Syntax(Syntax::Operator),
+  Role::Syntax(Syntax::Punctuation),
 ];
 
 #[test]
