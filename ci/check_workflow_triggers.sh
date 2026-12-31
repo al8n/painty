@@ -7,13 +7,10 @@
 # there and no expression can stand in for the name. A literal list goes stale silently, and the
 # only symptom is an absence: `gh run list --branch <trunk>` printing nothing.
 #
-# This is carried into painty from its first commit rather than added after the fact, because the
-# sibling repositories have the evidence. In one, all four workflows listed `main` alone while
-# every pull request was being merged into a separate trunk, so that trunk went its entire life
-# without a single post-merge run and nothing anywhere said so. Separately, and twice,
-# a workflow defect was fixed in `ci.yml` and left alive in the sibling files in the same
-# repository. Both failures are invisible from inside a run, so the assertion has to be made by
-# the runs that DO happen.
+# A workflow that lists only `main` runs for no merge landing on another trunk, leaving that
+# trunk with no post-merge run and no error anywhere. Separately, a workflow fix applied to
+# `ci.yml` can be missed in the other workflow files of the same repository. Both failures are
+# invisible from inside a run, so the assertion has to be made by the runs that DO happen.
 #
 # Four invariants:
 #

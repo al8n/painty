@@ -395,10 +395,7 @@ impl<W: std::io::Write> Log<'_, W> {
     inputs: &[Input<'_>],
   ) -> std::io::Result<()> {
     if self.failed {
-      return Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "SARIF log writer previously failed",
-      ));
+      return Err(std::io::Error::other("SARIF log writer previously failed"));
     }
     let mut writer = crate::io::IoWriter::new(&mut self.out);
     let write_res = (|| {
@@ -420,10 +417,7 @@ impl<W: std::io::Write> Log<'_, W> {
   #[cfg_attr(docsrs, doc(cfg(all(feature = "sarif", feature = "std"))))]
   pub fn finish_io(mut self) -> std::io::Result<W> {
     if self.failed {
-      return Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "SARIF log writer previously failed",
-      ));
+      return Err(std::io::Error::other("SARIF log writer previously failed"));
     }
     let mut writer = crate::io::IoWriter::new(&mut self.out);
     let result = fmt::Write::write_str(&mut writer, "]}]}").map_err(|_| std::io::ErrorKind::Other);

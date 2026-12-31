@@ -2,18 +2,11 @@ name: macOS
 
 # ── THE QUEUE-BOUND LANE ────────────────────────────────────────────────────────────────────
 #
-# These legs would ordinarily be the `macos-latest` row of `CI`'s `clippy`, `build` and `test`
-# matrices. They are in their own workflow from this repository's first commit, on measured
-# evidence from another repository rather than on a guess.
-#
-# There, macOS-bound jobs are FAST once they start and slow only because they wait: in the last
-# `CI` run that concluded at all, `clippy (macos-latest)` waited 6h08m to run 7m24s, `build`
-# waited 9h17m to run 6m05s and `test` waited 9h26m to run 18m12s. A run's conclusion is a
-# property of the WHOLE run, so those queues made every other verdict in the run unreadable —
-# `CI` failed to conclude on four consecutive pull requests and two of them merged with no
-# verdict at all. The binding constraint is the ACCOUNT's macOS runner concurrency, shared with
-# every other repository, so a brand-new repository inherits the queue on day one and gains
-# nothing by discovering it the same way.
+# These legs are the `macos-latest` row of `CI`'s `clippy`, `build` and `test` matrices, in a
+# workflow of their own. macOS runner concurrency is an account-wide limit: a job that is fast
+# once it starts can wait hours for a runner, and a run's conclusion is a property of the WHOLE
+# run, so a single queued macOS cell keeps every other verdict in `CI` from being readable.
+# Here the wait stays confined, and a macOS-only failure reads on its own.
 #
 # This is a scheduling split, not a coverage decision: every step below is what `CI` would have
 # run on `macos-latest`, and it reports separately so that a macOS-only failure is readable on
