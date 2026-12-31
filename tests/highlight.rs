@@ -857,3 +857,68 @@ fn the_stylesheet_has_a_rule_for_each_class_the_image_uses_and_no_other() {
     "stylesheet rules must match the exact set of classes used in the SVG"
   );
 }
+
+#[test]
+fn an_empty_run_past_from_advances_to_the_next_run() {
+  struct EmptyThenKeyword;
+
+  impl Highlight for EmptyThenKeyword {
+    fn run(&self, _line: Line<'_>, from: usize) -> Option<SyntaxRun> {
+      if from == 0 {
+        Some(SyntaxRun::new(Span::empty(1), Syntax::Comment))
+      } else if from < 3 {
+        Some(SyntaxRun::new(Span::new(1, 3), Syntax::Keyword))
+      } else {
+        None
+      }
+    }
+  }
+
+  let text = "abc";
+  let input = Input::new(Source::new(text)).with_highlight(&EmptyThenKeyword);
+  let msg = "check";
+  let diag = Diagnostic::new(
+    "E001",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(1, 3)),
+  );
+
+  // All four terminal styles must still colour `bc` as Keyword (Ansi16 Magenta = `\x1b[35m`).
+  for (style_name, base_term) in styles() {
+    let term = base_term.with_capability(ColorCapability::Ansi16);
+    let rendered = render_term(&term, &diag, &[input]);
+    assert!(
+      rendered.contains("a\x1b[35mbc\x1b[0m"),
+      "{style_name} dropped the keyword after an empty run:\n{rendered:?}"
+    );
+  }
+
+  // HTML must colour `bc` as `painty-syntax-keyword` and emit no empty comment span.
+  let html = render_html(&Html::new(), &diag, &[input]);
+  assert!(
+    html.contains(r#"a<span class="painty-covered painty-primary"><span class="painty-syntax-keyword">bc</span></span>"#),
+    "HTML dropped the keyword after an empty run:\n{html}"
+  );
+  assert!(
+    !html.contains("painty-syntax-comment"),
+    "empty run should not emit a comment span:\n{html}"
+  );
+
+  // SVG must colour `bc` as `painty-syntax-keyword` and omit unused `painty-syntax-comment`.
+  #[cfg(feature = "svg")]
+  {
+    let mut svg = String::new();
+    Terminal::plain()
+      .render_svg(&diag, &[input], &mut svg)
+      .expect("String writer never fails");
+    assert!(
+      svg.contains(r#"class="painty-syntax-keyword""#),
+      "SVG dropped the keyword after an empty run:\n{svg}"
+    );
+    assert!(
+      !svg.contains("painty-syntax-comment"),
+      "empty run should not emit a comment class in SVG:\n{svg}"
+    );
+  }
+}
