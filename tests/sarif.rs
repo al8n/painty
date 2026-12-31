@@ -356,3 +356,204 @@ fn a_rule_is_found_by_its_id() {
   assert_eq!(val_unmatched["ruleId"], "E999");
   assert!(val_unmatched.get("ruleIndex").is_none());
 }
+
+#[test]
+fn empty_message_with_empty_primary_label_falls_back_to_dash() {
+  let inputs = [Input::new(Source::new("abc")).with_origin("a.rs")];
+  let empty = "";
+  let diag = Diagnostic::new(
+    "",
+    Severity::Error,
+    &empty,
+    Location::new(0, Span::new(0, 1)),
+  )
+  .with_primary_label("");
+  let val: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag, &inputs)).unwrap();
+  assert_eq!(val["message"]["text"], "-");
+}
+
+#[test]
+fn leading_bom_does_not_shift_line_one_columns() {
+  let text = "\u{feff}abc\ndef\n";
+  let inputs = [Input::new(Source::new(text)).with_origin("bom.rs")];
+  let msg = "here";
+
+  // Span covering `b` (bytes 4..5 after 3-byte BOM + 'a'): line 1, columns 2..3.
+  let diag1 = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(4, 5)),
+  );
+  let val1: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag1, &inputs)).unwrap();
+  let r1 = &val1["locations"][0]["physicalLocation"]["region"];
+  assert_eq!(r1["startLine"], 1);
+  assert_eq!(r1["startColumn"], 2);
+  assert_eq!(r1["endLine"], 1);
+  assert_eq!(r1["endColumn"], 3);
+
+  // Offset 0 (before BOM) stays at column 1, never 0.
+  let diag0 = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(0, 3)),
+  );
+  let val0: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag0, &inputs)).unwrap();
+  let r0 = &val0["locations"][0]["physicalLocation"]["region"];
+  assert_eq!(r0["startLine"], 1);
+  assert_eq!(r0["startColumn"], 1);
+  assert_eq!(r0["endLine"], 1);
+  assert_eq!(r0["endColumn"], 1);
+
+  // Line 2 (`e`, byte 8..9) is unaffected by line 1's BOM.
+  let diag2 = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(8, 9)),
+  );
+  let val2: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag2, &inputs)).unwrap();
+  let r2 = &val2["locations"][0]["physicalLocation"]["region"];
+  assert_eq!(r2["startLine"], 2);
+  assert_eq!(r2["startColumn"], 2);
+  assert_eq!(r2["endLine"], 2);
+  assert_eq!(r2["endColumn"], 3);
+
+  // Single-line BOM text ending in `\n`: EOF stays on line 1, column adjusted by -1.
+  let one_line = "\u{feff}ab\n";
+  let one_inputs = [Input::new(Source::new(one_line)).with_origin("one.rs")];
+  let diag_eof = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(3, one_line.len())),
+  );
+  let val_eof: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag_eof, &one_inputs)).unwrap();
+  let re = &val_eof["locations"][0]["physicalLocation"]["region"];
+  assert_eq!(re["startLine"], 1);
+  assert_eq!(re["startColumn"], 1);
+  assert_eq!(re["endLine"], 1);
+  assert_eq!(re["endColumn"], 4);
+}
+
+#[test]
+fn log_refuses_further_writes_after_a_mid_result_failure() {
+  struct FailOnceWriter {
+    buf: String,
+    fail_on_call: usize,
+    calls: usize,
+  }
+
+  impl core::fmt::Write for FailOnceWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      self.calls += 1;
+      if self.calls == self.fail_on_call {
+        return Err(core::fmt::Error);
+      }
+      self.buf.push_str(s);
+      Ok(())
+    }
+  }
+
+  let sarif = Sarif::new("tool");
+  let inputs = [Input::new(Source::new("abc")).with_origin("a.rs")];
+  let msg = "boom";
+  let diag = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(0, 1)),
+  );
+
+  // First determine how many write calls `begin` makes, then fail mid-way through `result`.
+  let mut probe = FailOnceWriter {
+    buf: String::new(),
+    fail_on_call: usize::MAX,
+    calls: 0,
+  };
+  let _ = sarif.begin(&mut probe).unwrap();
+  let head_calls = probe.calls;
+
+  let mut writer = FailOnceWriter {
+    buf: String::new(),
+    fail_on_call: head_calls + 3,
+    calls: 0,
+  };
+  let mut log = sarif.begin(&mut writer).unwrap();
+  assert!(log.result(&diag, &inputs).is_err());
+  let len_after_fail = writer.buf.len();
+  let calls_after_fail = writer.calls;
+
+  // Writer now succeeds again, yet the log must keep refusing and write zero bytes.
+  assert!(log.result(&diag, &inputs).is_err());
+  assert!(log.finish().is_err());
+  assert_eq!(writer.buf.len(), len_after_fail);
+  assert_eq!(writer.calls, calls_after_fail);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn log_io_refuses_further_writes_after_a_mid_result_failure() {
+  struct FailOnceIo {
+    buf: Vec<u8>,
+    fail_on_call: usize,
+    calls: usize,
+  }
+
+  impl std::io::Write for FailOnceIo {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+      self.calls += 1;
+      if self.calls == self.fail_on_call {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::BrokenPipe,
+          "injected write failure",
+        ));
+      }
+      self.buf.extend_from_slice(data);
+      Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let sarif = Sarif::new("tool");
+  let inputs = [Input::new(Source::new("abc")).with_origin("a.rs")];
+  let msg = "boom";
+  let diag = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(0, 1)),
+  );
+
+  let mut probe = FailOnceIo {
+    buf: Vec::new(),
+    fail_on_call: usize::MAX,
+    calls: 0,
+  };
+  let _ = sarif.begin_io(&mut probe).unwrap();
+  let head_calls = probe.calls;
+
+  let mut writer = FailOnceIo {
+    buf: Vec::new(),
+    fail_on_call: head_calls + 3,
+    calls: 0,
+  };
+  let mut log = sarif.begin_io(&mut writer).unwrap();
+  assert!(log.result_io(&diag, &inputs).is_err());
+  let len_after_fail = writer.buf.len();
+  let calls_after_fail = writer.calls;
+
+  assert!(log.result_io(&diag, &inputs).is_err());
+  assert!(log.finish_io().is_err());
+  assert_eq!(writer.buf.len(), len_after_fail);
+  assert_eq!(writer.calls, calls_after_fail);
+}
