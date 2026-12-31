@@ -35,7 +35,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits, slot},
 };
 use crate::{Diagnostic, Role};
@@ -129,14 +129,20 @@ impl Presentation for Codespan {
   /// Recorded rather than differentiated. Two renderers designed independently arrived at the same
   /// header, and inventing a difference to make this method carry one would be the opposite of what
   /// the styles are here to measure.
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result {
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result {
     let severity = diagnostic.severity();
     paint.styled(Role::Severity(severity), severity.as_str())?;
     paint.styled(Role::Code, "[")?;
-    paint.styled(Role::Code, diagnostic.code())?;
+    paint.styled_linked(Role::Code, diagnostic.code(), link)?;
     paint.styled(Role::Code, "]")?;
     paint.frame(": ")?;
-    paint.shown(diagnostic.message())?;
+    paint.shown(message)?;
     paint.newline()
   }
 
@@ -168,12 +174,26 @@ impl Presentation for Codespan {
     paint.newline()
   }
 
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.pad(gutter - digits(number))?;
-    paint.styled(Role::LineNumber, &number.to_string())?;
+    paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, BAR.encode_utf8(&mut [0; 4]))?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, BAR.encode_utf8(&mut [0; 4]))?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The plan's columns and one blank. Both ends of a multi-line span are drawn on rows of their
@@ -266,14 +286,16 @@ impl Presentation for Codespan {
   }
 
   /// `= ` and the caller's own words, with no word of this crate's in front of them.
-  ///
-  /// The bullet is where [`Rustc`](super::rustc::Rustc)'s is and what follows it is not: the crate
-  /// this style is named for renders a note as the note, on the reasoning that a producer writing
-  /// "consider using a wildcard pattern" has already said what kind of thing it is.
-  fn help(&self, paint: &mut Painter<'_>, gutter: u64, help: &str, _drawn: Drawn) -> fmt::Result {
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    row: FooterRow<'_>,
+    _context: FooterContext,
+  ) -> fmt::Result {
     paint.pad(gutter + 1)?;
     paint.frame("= ")?;
-    paint.styled(Role::Help, help)?;
+    paint.styled(row.kind.role(), row.text)?;
     paint.newline()
   }
 

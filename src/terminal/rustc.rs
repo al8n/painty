@@ -42,7 +42,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits},
 };
 use crate::{Diagnostic, Role};
@@ -106,14 +106,20 @@ const fn marker(primary: bool) -> char {
 }
 
 impl Presentation for Rustc {
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result {
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result {
     let severity = diagnostic.severity();
     paint.styled(Role::Severity(severity), severity.as_str())?;
     paint.styled(Role::Code, "[")?;
-    paint.styled(Role::Code, diagnostic.code())?;
+    paint.styled_linked(Role::Code, diagnostic.code(), link)?;
     paint.styled(Role::Code, "]")?;
     paint.frame(": ")?;
-    paint.shown(diagnostic.message())?;
+    paint.shown(message)?;
     paint.newline()
   }
 
@@ -146,12 +152,26 @@ impl Presentation for Rustc {
     paint.newline()
   }
 
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.pad(gutter - digits(number))?;
-    paint.styled(Role::LineNumber, &number.to_string())?;
+    paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, "|")?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, "|")?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The plan's columns and one blank, whatever is turning on the row: an opening is either the
@@ -285,12 +305,19 @@ impl Presentation for Rustc {
     self.corner(paint, frame, column, phrase, true)
   }
 
-  fn help(&self, paint: &mut Painter<'_>, gutter: u64, help: &str, _drawn: Drawn) -> fmt::Result {
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    row: FooterRow<'_>,
+    _context: FooterContext,
+  ) -> fmt::Result {
+    let role = row.kind.role();
     paint.pad(gutter + 1)?;
     paint.frame("= ")?;
-    paint.styled(Role::Help, "help")?;
+    paint.styled(role, row.kind.lower())?;
     paint.frame(": ")?;
-    paint.styled(Role::Help, help)?;
+    paint.styled(role, row.text)?;
     paint.newline()
   }
 

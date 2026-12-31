@@ -91,6 +91,17 @@
 //! | `painty-label` | a `<span>` | the phrase attached to a position |
 //! | `painty-elision` | a row | lines left out between two rows |
 //! | `painty-help` | a `<p>` | what the reader can do — [`Role::Help`] |
+//! | `painty-note` | a `<p>` | an informational note — [`Role::Note`] |
+//! | `painty-suggestion` | a `<section>` | one suggested code change |
+//! | `painty-removed` | a row | an old source row inside a suggestion |
+//! | `painty-added` | a row | a new source row inside a suggestion |
+//! | `painty-insertion` | an `<ins>` | text inserted by a suggestion — [`Role::Insertion`] |
+//! | `painty-deletion` | a `<del>` | text removed by a suggestion — [`Role::Deletion`] |
+//! | `painty-related` | a related root `<div>` | a related diagnostic nested inside its parent |
+//! | `painty-omitted` | a `<p>` | marker when related diagnostics hit a depth or count ceiling |
+//! | `painty-unnecessary` | a root `<div>` | diagnostic tagged as unnecessary or unused |
+//! | `painty-deprecated` | a root `<div>` | diagnostic tagged as deprecated or obsolete |
+//! | `painty-syntax-keyword`, `painty-syntax-type`, `painty-syntax-function`, `painty-syntax-variable`, `painty-syntax-property`, `painty-syntax-constant`, `painty-syntax-attribute`, `painty-syntax-string`, `painty-syntax-number`, `painty-syntax-comment`, `painty-syntax-operator`, `painty-syntax-punctuation` | a `<span>` | syntax-highlighted source run — [`Role::Syntax`] |
 //!
 //! Three of them repay a sentence. `painty-gutter` and `painty-number` sit on the **same** element,
 //! because HTML has no bars for a gutter to be made of and the line-number cell is the whole of the
@@ -163,9 +174,13 @@ mod tests;
 use core::fmt;
 
 use crate::{
-  Diagnostic, Input, Line, Position, Role, Severity, Source, Span, elide,
+  Diagnostic, Highlight, Input, Line, NoteKind, Position, Role, Severity, Source, Span, Syntax,
+  elide,
   escape::Escaped,
+  highlight::RunCursor,
+  link, related,
   source::{Walk, clip, draws_on, ends_on},
+  suggest,
 };
 
 /// Renders a diagnostic and its source as HTML.
@@ -173,23 +188,56 @@ use crate::{
 /// One element per thing, one class per role, and every byte of the caller's text escaped on its
 /// way out. See [the module documentation](self) for the class vocabulary and for what this
 /// deliberately does not do.
-///
-/// # Nothing to configure, and it is `#[non_exhaustive]` anyway
-///
-/// A terminal renderer has to know a palette, a colour capability and a tab width because it
-/// resolves appearance itself. This resolves none: appearance is the stylesheet's. So there is
-/// nothing to configure today, and the attribute is what keeps that from being a promise — a
-/// caller cannot write `Html` as a literal, so a field added later is not a breaking change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub struct Html;
+pub struct Html {
+  context_before: u64,
+  context_after: u64,
+  related_depth: usize,
+}
+
+impl Default for Html {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 impl Html {
-  /// The renderer.
+  /// The renderer, with no extra context lines before or after marked regions and the default
+  /// related-diagnostic depth ([`Diagnostic::max_related_depth`]).
   #[inline]
   #[must_use]
   pub const fn new() -> Self {
-    Self
+    Self {
+      context_before: 0,
+      context_after: 0,
+      related_depth: Diagnostic::max_related_depth(),
+    }
+  }
+
+  /// Sets how many lines of source context to show before and after each marked region.
+  ///
+  /// Defaults to `(0, 0)`. Context clamps to the start and end of the input, and a single omitted
+  /// line between two context regions is drawn as that line rather than as an elision row.
+  #[inline]
+  #[must_use]
+  pub const fn with_context_lines(mut self, before: u64, after: u64) -> Self {
+    self.context_before = before;
+    self.context_after = after;
+    self
+  }
+
+  /// Sets how deep related diagnostics are drawn.
+  ///
+  /// Clamped to `0..=`[`Diagnostic::max_related_depth`] (default 8). `0` draws no related
+  /// diagnostics.
+  #[inline]
+  #[must_use]
+  pub const fn with_related_depth(mut self, depth: usize) -> Self {
+    let max = Diagnostic::max_related_depth();
+    self.related_depth = if depth > max { max } else { depth };
+    self
   }
 
   /// Writes `diagnostic` against the caller's inputs.
@@ -197,14 +245,75 @@ impl Html {
   /// A location's `source` indexes `inputs`, exactly as it does for the terminal: out of range
   /// draws no block rather than a fabricated one, on the same terms as
   /// [`Location::entire`](crate::Location::entire). A diagnostic that names no drawable position
-  /// still renders — its header, its help and nothing between them.
+  /// still renders — its header, its notes and nothing between them.
   pub fn render(
     &self,
     diagnostic: &Diagnostic<'_>,
     inputs: &[Input<'_>],
     out: &mut impl fmt::Write,
   ) -> fmt::Result {
-    Page { out }.render(diagnostic, inputs)
+    Page {
+      out,
+      context_before: self.context_before,
+      context_after: self.context_after,
+      related_depth: self.related_depth,
+    }
+    .render(diagnostic, inputs)
+  }
+
+  /// Returns a [`fmt::Display`] adapter that streams this render when formatted.
+  ///
+  /// HTML rendering allocates nothing on its own, so formatting can fail only if the formatter or
+  /// a caller [`fmt::Display`] message returns an error.
+  #[inline]
+  #[must_use]
+  pub const fn display<'a>(
+    &'a self,
+    diagnostic: &'a Diagnostic<'a>,
+    inputs: &'a [Input<'a>],
+  ) -> Rendered<'a> {
+    Rendered {
+      html: self,
+      diagnostic,
+      inputs,
+    }
+  }
+
+  /// Writes `diagnostic` against the caller's inputs into a [`std::io::Write`].
+  ///
+  /// Preserves the exact [`std::io::Error`] returned by `out`. If formatting fails without an I/O
+  /// error from `out` (for example, from a failing caller [`fmt::Display`]), returns an error with
+  /// [`std::io::ErrorKind::Other`].
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "html", feature = "std"))))]
+  pub fn render_io(
+    &self,
+    diagnostic: &Diagnostic<'_>,
+    inputs: &[Input<'_>],
+    out: &mut impl std::io::Write,
+  ) -> std::io::Result<()> {
+    let mut writer = crate::io::IoWriter::new(out);
+    let result = self
+      .render(diagnostic, inputs, &mut writer)
+      .map_err(|_| std::io::ErrorKind::Other);
+    writer.finish(result)
+  }
+}
+
+/// A [`fmt::Display`] wrapper returned by [`Html::display`].
+///
+/// Streams the HTML render directly into the formatter without allocating, so formatting can fail
+/// only if the formatter or a caller [`fmt::Display`] message returns an error.
+#[derive(Debug, Clone, Copy)]
+pub struct Rendered<'a> {
+  html: &'a Html,
+  diagnostic: &'a Diagnostic<'a>,
+  inputs: &'a [Input<'a>],
+}
+
+impl fmt::Display for Rendered<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.html.render(self.diagnostic, self.inputs, f)
   }
 }
 
@@ -299,7 +408,22 @@ const fn class(role: Role) -> &'static str {
     Role::LineNumber => "painty-number",
     Role::SourceText => "painty-text",
     Role::Help => "painty-help",
+    Role::Note => "painty-note",
+    Role::Insertion => "painty-insertion",
+    Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
+    Role::Syntax(Syntax::Keyword) => "painty-syntax-keyword",
+    Role::Syntax(Syntax::Type) => "painty-syntax-type",
+    Role::Syntax(Syntax::Function) => "painty-syntax-function",
+    Role::Syntax(Syntax::Variable) => "painty-syntax-variable",
+    Role::Syntax(Syntax::Property) => "painty-syntax-property",
+    Role::Syntax(Syntax::Constant) => "painty-syntax-constant",
+    Role::Syntax(Syntax::Attribute) => "painty-syntax-attribute",
+    Role::Syntax(Syntax::String) => "painty-syntax-string",
+    Role::Syntax(Syntax::Number) => "painty-syntax-number",
+    Role::Syntax(Syntax::Comment) => "painty-syntax-comment",
+    Role::Syntax(Syntax::Operator) => "painty-syntax-operator",
+    Role::Syntax(Syntax::Punctuation) => "painty-syntax-punctuation",
   }
 }
 
@@ -320,6 +444,9 @@ const fn role_of(primary: bool) -> Role {
 /// then a question about two method names rather than about every string in the file.
 struct Page<'a> {
   out: &'a mut dyn fmt::Write,
+  context_before: u64,
+  context_after: u64,
+  related_depth: usize,
 }
 
 impl Page<'_> {
@@ -370,12 +497,49 @@ impl Page<'_> {
   /// two orderings below are opaque iterator types, and an opaque type's item is not covariant, so
   /// they have to be produced at one lifetime rather than shortened to one.
   fn render<'a>(&mut self, diagnostic: &Diagnostic<'a>, inputs: &[Input<'a>]) -> fmt::Result {
-    // The root element is opened before anything is written into it and closed after the help,
-    // which is what a terminal style has to spend two hooks and a `Drawn` flag to approximate.
-    self.open(
-      "div",
-      &["painty", class(Role::Severity(diagnostic.severity()))],
-    )?;
+    related::walk(diagnostic, self.related_depth, |event| match event {
+      related::Event::Enter(current, depth) => self.render_one(current, inputs, depth > 0),
+      related::Event::Omitted(..) => {
+        self.open("p", &["painty-omitted"])?;
+        self.markup("(more related diagnostics not shown)")?;
+        self.close("p")?;
+        self.markup("\n")
+      }
+      related::Event::Leave => {
+        self.close("div")?;
+        self.markup("\n")
+      }
+    })
+  }
+
+  /// Opens one diagnostic's root element and draws its header, blocks, notes and suggestions.
+  ///
+  /// The closing `</div>` is written by the caller after any related diagnostics nested inside it.
+  fn render_one<'a>(
+    &mut self,
+    diagnostic: &Diagnostic<'a>,
+    inputs: &[Input<'a>],
+    is_related: bool,
+  ) -> fmt::Result {
+    let mut classes = [""; 5];
+    let mut count = 0;
+    classes[count] = "painty";
+    count += 1;
+    classes[count] = class(Role::Severity(diagnostic.severity()));
+    count += 1;
+    if diagnostic.is_unnecessary() {
+      classes[count] = "painty-unnecessary";
+      count += 1;
+    }
+    if diagnostic.is_deprecated() {
+      classes[count] = "painty-deprecated";
+      count += 1;
+    }
+    if is_related {
+      classes[count] = "painty-related";
+      count += 1;
+    }
+    self.open("div", &classes[..count])?;
     self.markup("\n")?;
     self.header(diagnostic)?;
 
@@ -389,15 +553,167 @@ impl Page<'_> {
       )?;
     }
 
-    if let Some(help) = diagnostic.help() {
-      self.open("p", &[class(Role::Help)])?;
-      self.text(help)?;
+    for note in diagnostic.notes() {
+      let role = match note.kind() {
+        NoteKind::Help => Role::Help,
+        NoteKind::Note => Role::Note,
+      };
+      self.open("p", &[class(role)])?;
+      self.text(note.text())?;
       self.close("p")?;
       self.markup("\n")?;
     }
 
-    self.close("div")?;
+    for suggestion in diagnostic.suggestions() {
+      self.suggestion(suggestion, inputs)?;
+    }
+
+    Ok(())
+  }
+
+  /// Renders one suggestion: its message, and its blocks when its edits fit and produce rows.
+  fn suggestion(
+    &mut self,
+    suggestion: &crate::Suggestion<'_>,
+    inputs: &[Input<'_>],
+  ) -> fmt::Result {
+    let edits = suggestion.edits();
+    if !suggest::has_drawable_blocks(edits, inputs) {
+      self.open("section", &["painty-suggestion"])?;
+      self.open("p", &[class(Role::Help)])?;
+      self.text(suggestion.message())?;
+      self.close("p")?;
+      self.close("section")?;
+      return self.markup("\n");
+    }
+
+    self.open("section", &["painty-suggestion"])?;
+    self.markup("\n")?;
+    self.open("p", &[class(Role::Help)])?;
+    self.text(suggestion.message())?;
+    self.close("p")?;
+    self.markup("\n")?;
+
+    let mut after = None;
+    while let Some((first_idx, source_idx)) = suggest::next_input(edits, after) {
+      after = Some(first_idx);
+      let input = inputs[source_idx];
+      let source = input.source();
+      if !suggest::input_has_rows(edits, source_idx, source) {
+        continue;
+      }
+
+      self.open("section", &["painty-block"])?;
+      self.markup("\n")?;
+      self.origin(
+        input.origin(),
+        source.position(edits[first_idx].span().start()),
+      )?;
+      self.open("pre", &["painty-excerpt"])?;
+
+      let mut first_row = true;
+      suggest::walk_input_rows(
+        edits,
+        source_idx,
+        source,
+        self.context_before,
+        self.context_after,
+        |event| match event {
+          suggest::RowEvent::Context(line) => {
+            self.separate(&mut first_row)?;
+            self.open("span", &["painty-row"])?;
+            self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+            self.number(line.number())?;
+            self.close("span")?;
+            self.open("span", &[class(Role::SourceText)])?;
+            self.text(line.text())?;
+            self.close("span")?;
+            self.close("span")
+          }
+          suggest::RowEvent::Gap => {
+            self.separate(&mut first_row)?;
+            self.elision()
+          }
+          suggest::RowEvent::Insert { number, row, .. }
+          | suggest::RowEvent::New { number, row, .. } => {
+            self.separate(&mut first_row)?;
+            self.suggestion_added_row(number, row)
+          }
+          suggest::RowEvent::Remove { hunk, line } | suggest::RowEvent::Old { hunk, line } => {
+            self.separate(&mut first_row)?;
+            self.suggestion_removed_row(hunk, line)
+          }
+        },
+      )?;
+
+      self.close("pre")?;
+      self.markup("\n")?;
+      self.close("section")?;
+      self.markup("\n")?;
+    }
+
+    self.close("section")?;
     self.markup("\n")
+  }
+
+  /// Writes one added suggestion row with coalesced `<ins class="painty-insertion">` runs.
+  fn suggestion_added_row(&mut self, number: u64, row: suggest::NewRow<'_>) -> fmt::Result {
+    self.open("span", &["painty-row", "painty-added"])?;
+    self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+    self.number(number)?;
+    self.close("span")?;
+    self.open("span", &[class(Role::SourceText)])?;
+
+    let mut in_ins = false;
+    for segment in row.segments() {
+      if segment.text.is_empty() {
+        continue;
+      }
+      if segment.is_changed() {
+        if !in_ins {
+          self.open("ins", &[class(Role::Insertion)])?;
+          in_ins = true;
+        }
+        self.text(segment.text)?;
+      } else {
+        if in_ins {
+          self.close("ins")?;
+          in_ins = false;
+        }
+        self.text(segment.text)?;
+      }
+    }
+    if in_ins {
+      self.close("ins")?;
+    }
+
+    self.close("span")?;
+    self.close("span")
+  }
+
+  /// Writes one removed suggestion row with coalesced `<del class="painty-deletion">` runs.
+  fn suggestion_removed_row(&mut self, hunk: suggest::Hunk<'_>, line: Line<'_>) -> fmt::Result {
+    self.open("span", &["painty-row", "painty-removed"])?;
+    self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+    self.number(line.number())?;
+    self.close("span")?;
+    self.open("span", &[class(Role::SourceText)])?;
+
+    for segment in hunk.old_segments(line) {
+      if segment.text.is_empty() {
+        continue;
+      }
+      if segment.removed {
+        self.open("del", &[class(Role::Deletion)])?;
+        self.text(segment.text)?;
+        self.close("del")?;
+      } else {
+        self.text(segment.text)?;
+      }
+    }
+
+    self.close("span")?;
+    self.close("span")
   }
 
   /// The severity, the code and the message.
@@ -407,9 +723,19 @@ impl Page<'_> {
     // painty's own word for the rung, not the caller's.
     self.markup(diagnostic.severity().as_str())?;
     self.close("span")?;
-    self.open("span", &[class(Role::Code)])?;
-    self.text(diagnostic.code())?;
-    self.close("span")?;
+    if let Some(url) = diagnostic.url().filter(|url| link::is_allowed(url)) {
+      self.markup("<a class=\"")?;
+      self.markup(class(Role::Code))?;
+      self.markup("\" href=\"")?;
+      self.text(url)?;
+      self.markup("\" rel=\"noopener noreferrer\">")?;
+      self.text(diagnostic.code())?;
+      self.close("a")?;
+    } else {
+      self.open("span", &[class(Role::Code)])?;
+      self.text(diagnostic.code())?;
+      self.close("span")?;
+    }
     self.open("span", &["painty-message"])?;
     self.display(diagnostic.message())?;
     self.close("span")?;
@@ -473,6 +799,7 @@ impl Page<'_> {
     all: impl Iterator<Item = Drawable<'a>> + Clone,
   ) -> fmt::Result {
     let source = input.source();
+    let highlight = input.highlight();
     let marks = in_input(all, earliest.input, source);
 
     self.open("section", &["painty-block"])?;
@@ -536,30 +863,96 @@ impl Page<'_> {
       }
 
       if let Some(previous) = above {
-        let shown = elide::shown_between(
+        match elide::between(
           previous.number(),
           anchor.number(),
           opens_a_bracket(marks.clone(), previous),
-        );
-        let mut line = previous;
-        while line.number() < shown {
-          let Some(after) = source.line_after(line) else {
+          self.context_before,
+          self.context_after,
+        ) {
+          elide::Between::All => {
+            let mut line = previous;
+            while line.number() + 1 < anchor.number() {
+              let Some(after) = source.line_after(line) else {
+                break;
+              };
+              line = after;
+              self.separate(&mut first)?;
+              self.row(line, marks.clone(), highlight)?;
+            }
+          }
+          elide::Between::Gap {
+            after_previous,
+            before_next,
+          } => {
+            let mut line = previous;
+            while line.number() < after_previous {
+              let Some(after) = source.line_after(line) else {
+                break;
+              };
+              line = after;
+              self.separate(&mut first)?;
+              self.row(line, marks.clone(), highlight)?;
+            }
+
+            let mut lead = anchor;
+            while lead.number() > before_next {
+              let Some(before) = source.line_before(lead) else {
+                break;
+              };
+              lead = before;
+            }
+
+            if line.number() + 1 < lead.number() {
+              self.separate(&mut first)?;
+              self.elision()?;
+            }
+            while lead.number() < anchor.number() {
+              self.separate(&mut first)?;
+              self.row(lead, marks.clone(), highlight)?;
+              let Some(after) = source.line_after(lead) else {
+                break;
+              };
+              lead = after;
+            }
+          }
+        }
+      } else if self.context_before > 0 {
+        let from = elide::context_before(anchor.number(), self.context_before);
+        let mut lead = anchor;
+        while lead.number() > from {
+          let Some(before) = source.line_before(lead) else {
             break;
           };
-          line = after;
-          self.separate(&mut first)?;
-          self.row(line, marks.clone())?;
+          lead = before;
         }
-        // Read off the line actually reached rather than off `shown`, so a source that ends early
-        // says so with a gap instead of claiming rows it never drew.
-        if line.number() < anchor.number() - 1 {
+        while lead.number() < anchor.number() {
           self.separate(&mut first)?;
-          self.elision()?;
+          self.row(lead, marks.clone(), highlight)?;
+          let Some(after) = source.line_after(lead) else {
+            break;
+          };
+          lead = after;
         }
       }
       self.separate(&mut first)?;
-      self.row(anchor, marks.clone())?;
+      self.row(anchor, marks.clone(), highlight)?;
       above = Some(anchor);
+    }
+
+    if let Some(last) = above
+      && self.context_after > 0
+    {
+      let until = elide::context_after(last.number(), self.context_after);
+      let mut line = last;
+      while line.number() < until {
+        let Some(after) = source.line_after(line) else {
+          break;
+        };
+        line = after;
+        self.separate(&mut first)?;
+        self.row(line, marks.clone(), highlight)?;
+      }
     }
 
     self.close("pre")?;
@@ -608,13 +1001,14 @@ impl Page<'_> {
     &mut self,
     line: Line<'a>,
     marks: impl Iterator<Item = (Drawable<'a>, Span)> + Clone,
+    highlight: Option<&'a dyn Highlight>,
   ) -> fmt::Result {
     self.open("span", &["painty-row"])?;
     self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
     self.number(line.number())?;
     self.close("span")?;
     self.open("span", &[class(Role::SourceText)])?;
-    self.runs(line, marks.clone())?;
+    self.runs(line, marks.clone(), highlight)?;
     self.close("span")?;
     self.close("span")?;
 
@@ -641,10 +1035,10 @@ impl Page<'_> {
     &mut self,
     line: Line<'a>,
     marks: impl Iterator<Item = (Drawable<'a>, Span)> + Clone,
+    highlight: Option<&'a dyn Highlight>,
   ) -> fmt::Result {
     let content = line.span();
-    let text = line.text();
-    let base = content.start();
+    let mut cursor = RunCursor::new(highlight, line, content.start(), content.end());
     // Only the marks this line shows, each clipped to it — layer 2's own two rules, so a span that
     // is somewhere else cannot contribute a degenerate range here.
     let here = marks
@@ -679,16 +1073,51 @@ impl Page<'_> {
       let covering = roles(here.clone().filter(|(_, covered)| {
         !covered.is_empty() && covered.start() <= at && covered.end() >= next
       }));
-      let run = &text[at - base..next - base];
       if covering.0 || covering.1 {
         self.covered(covering)?;
-        self.text(run)?;
+        self.highlighted_text(line, at, next, &mut cursor)?;
         self.close("span")?;
       } else {
-        self.text(run)?;
+        self.highlighted_text(line, at, next, &mut cursor)?;
       }
       at = next;
     }
+  }
+
+  /// Writes bytes `from..to` of `line`, wrapping each contiguous syntax run in `<span class="…">`
+  /// and coalescing adjacent runs that share the same [`Syntax`].
+  fn highlighted_text(
+    &mut self,
+    line: Line<'_>,
+    from: usize,
+    to: usize,
+    cursor: &mut RunCursor<'_>,
+  ) -> fmt::Result {
+    let base = line.span().start();
+    let text = line.text();
+    let mut pos = from;
+    let mut open_syntax: Option<Syntax> = None;
+
+    while pos < to {
+      let (next, syntax) = cursor.next_segment(pos, to);
+      debug_assert!(next > pos && next <= to);
+      if syntax != open_syntax {
+        if open_syntax.is_some() {
+          self.close("span")?;
+        }
+        if let Some(kind) = syntax {
+          self.open("span", &[class(Role::Syntax(kind))])?;
+        }
+        open_syntax = syntax;
+      }
+      self.text(&text[pos - base..next - base])?;
+      pos = next;
+    }
+
+    if open_syntax.is_some() {
+      self.close("span")?;
+    }
+    Ok(())
   }
 
   /// Opens the element around one run, in the roles of the marks covering it.

@@ -9,7 +9,7 @@ mod index;
 mod line;
 mod region;
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "alloc"))]
 pub use index::LineIndexBuf;
 pub use index::{LineIndex, LineIndexError};
 pub use line::{Line, LineBreak, Lines};
@@ -484,6 +484,36 @@ impl<'a> Source<'a> {
     Some(line::scan(self.text, start, line.number() + 1))
   }
 
+  /// Returns the line before `line`, or `None` when `line` is the first line.
+  ///
+  /// Constant time with [`Source::with_index`]; linear in the length of the preceding line
+  /// otherwise. Used by context-line rendering to walk backward from an anchor without rescanning
+  /// from the top of the text.
+  #[cfg(any(feature = "terminal", feature = "html", feature = "sarif"))]
+  pub(crate) fn line_before(&self, line: Line<'a>) -> Option<Line<'a>> {
+    let prev_number = line.number().checked_sub(1)?;
+    if prev_number == 0 {
+      return None;
+    }
+    if self.index.is_some() {
+      return self.line(prev_number);
+    }
+    let next_start = line.span().start();
+    let bytes = self.text.as_bytes();
+    let line_break = line::break_before(bytes, 0, next_start)?;
+    let end = next_start.checked_sub(line_break.byte_len())?;
+    let mut start = end;
+    while start > 0 && line::break_before(bytes, 0, start).is_none() {
+      start -= 1;
+    }
+    Some(Line::from_parts(
+      prev_number,
+      start,
+      &self.text[start..end],
+      Some(line_break),
+    ))
+  }
+
   /// Returns the line and column `offset` lands on.
   ///
   /// Total: an offset past the end of the text answers the end of the text, and an offset inside a
@@ -598,6 +628,23 @@ impl<'a> Source<'a> {
       end_position,
       first_line_start,
       last_line,
+    )
+  }
+
+  /// Reconstructs a [`Line`] from previously resolved parts in O(1).
+  #[cfg(feature = "terminal")]
+  #[inline]
+  pub(crate) fn line_from_parts(
+    &self,
+    number: u64,
+    span: Span,
+    line_break: Option<LineBreak>,
+  ) -> Line<'a> {
+    Line::from_parts(
+      number,
+      span.start(),
+      &self.text[span.start()..span.end()],
+      line_break,
     )
   }
 
@@ -736,6 +783,14 @@ impl<'a> Source<'a> {
   }
 }
 
+#[cfg(feature = "terminal")]
+#[derive(Debug, Clone, Copy)]
+struct IndexedCursor {
+  slot: usize,
+  offset: usize,
+  column: u64,
+}
+
 /// Resolves a set of spans against one text in a single forward walk.
 ///
 /// # What it is for
@@ -774,6 +829,10 @@ pub(crate) struct Walk<'a> {
   /// The line `cursor` stands on, once something has needed it. Finding where a line ENDS is
   /// linear in the line whatever the span, so it is found once per line rather than once per span.
   line: Option<Line<'a>>,
+  /// Last resolved `(slot, offset, column)` when `source` carries a [`LineIndex`], so ascending
+  /// spans on one indexed line count characters incrementally instead of rescanning from column 1.
+  #[cfg(feature = "terminal")]
+  indexed: Option<IndexedCursor>,
 }
 
 #[cfg(any(feature = "terminal", feature = "html"))]
@@ -785,6 +844,8 @@ impl<'a> Walk<'a> {
       source,
       cursor: Cursor::START,
       line: None,
+      #[cfg(feature = "terminal")]
+      indexed: None,
     }
   }
 
@@ -811,7 +872,7 @@ impl<'a> Walk<'a> {
   ///
   /// `offset` is expected already clamped by [`Source::clamped`](Source::clamped); it is walked to
   /// as given, which is total for any offset inside the text.
-  #[cfg(feature = "html")]
+  #[cfg(any(feature = "terminal", feature = "html"))]
   pub(crate) fn opens_on(&mut self, offset: usize) -> Line<'a> {
     if let Some(index) = self.source.index {
       let slot = self.source.slot_for(index, offset);
@@ -861,10 +922,32 @@ impl<'a> Walk<'a> {
   pub(crate) fn open(&mut self, span: Span) -> Opening<'a> {
     let clamped = self.source.clamped(span);
     let (at, line) = if let Some(index) = self.source.index {
-      let (at, slot) = self
-        .source
-        .indexed_position_and_slot(index, clamped.start());
-      (at, self.source.line_at_slot(index, slot))
+      let offset = clamped.start();
+      let slot = self.source.slot_for(index, offset);
+      let line_number = u64::try_from(slot).expect("line slot fits in u64") + 1;
+      let bytes = self.source.text.as_bytes();
+      let column = match self.indexed {
+        Some(prev) if prev.slot == slot && offset >= prev.offset => {
+          prev.column + count_chars(&bytes[prev.offset..offset])
+        }
+        _ => {
+          let line_start = self.source.indexed_start(index.starts()[slot]);
+          1 + count_chars(&bytes[line_start..offset])
+        }
+      };
+      self.indexed = Some(IndexedCursor {
+        slot,
+        offset,
+        column,
+      });
+      (
+        Position {
+          offset,
+          line: line_number,
+          column,
+        },
+        self.source.line_at_slot(index, slot),
+      )
     } else {
       if clamped.start() < self.cursor.offset {
         self.cursor = Cursor::START;
@@ -890,6 +973,11 @@ impl<'a> Walk<'a> {
     }
   }
 
+  #[cfg(feature = "terminal")]
+  pub(crate) fn close_span(&mut self, span: Span) -> RegionLine<'a> {
+    region::clip(self.closes_on(span.end()), span)
+  }
+
   /// Returns the LAST line `opening`'s span is drawn on, with the part of it that falls there.
   ///
   /// Exactly `source.resolve(span).lines().last().unwrap()`. Only meaningful for a span that
@@ -899,10 +987,9 @@ impl<'a> Walk<'a> {
   /// Forward from wherever the walk has got to, so a caller that interleaves this with
   /// [`open`](Self::open) in ascending offset order pays for one pass over the input rather than
   /// two. Total anyway: a span behind the cursor restarts the walk, on the same terms as `open`.
-  #[cfg(feature = "terminal")]
+  #[cfg(all(test, feature = "terminal"))]
   pub(crate) fn close(&mut self, opening: &Opening<'a>) -> RegionLine<'a> {
-    let span = opening.span;
-    region::clip(self.closes_on(span.end()), span)
+    self.close_span(opening.span)
   }
 
   /// The line `cursor` stands on, scanned once and then remembered.

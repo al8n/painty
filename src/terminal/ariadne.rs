@@ -34,7 +34,7 @@ use core::fmt;
 
 use super::{
   paint::Painter,
-  present::{Drawn, Frame, Onset, Part, Presentation},
+  present::{Drawn, FooterContext, FooterRow, Frame, Onset, Part, Presentation, Wall},
   render::{Block, Phrase, digits, slot},
 };
 use crate::{Diagnostic, Role, Severity};
@@ -135,15 +135,21 @@ impl Ariadne {
 }
 
 impl Presentation for Ariadne {
-  fn header(&self, paint: &mut Painter<'_>, diagnostic: &Diagnostic<'_>) -> fmt::Result {
+  fn header(
+    &self,
+    paint: &mut Painter<'_>,
+    diagnostic: &Diagnostic<'_>,
+    message: &dyn fmt::Display,
+    link: Option<&str>,
+  ) -> fmt::Result {
     let severity = diagnostic.severity();
     paint.styled(Role::Code, "[")?;
-    paint.styled(Role::Code, diagnostic.code())?;
+    paint.styled_linked(Role::Code, diagnostic.code(), link)?;
     paint.styled(Role::Code, "]")?;
     paint.frame_char(' ')?;
     paint.styled(Role::Severity(severity), kind(severity))?;
     paint.frame(": ")?;
-    paint.shown(diagnostic.message())?;
+    paint.shown(message)?;
     paint.newline()
   }
 
@@ -182,13 +188,27 @@ impl Presentation for Ariadne {
   }
 
   /// ` NN │ ` — the number, right-aligned, and the frame's own wall.
-  fn line_field(&self, paint: &mut Painter<'_>, gutter: u64, number: u64) -> fmt::Result {
+  fn line_field(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    number: u64,
+    wall: Wall,
+  ) -> fmt::Result {
     paint.frame_char(' ')?;
     paint.pad(gutter - digits(number))?;
-    paint.styled(Role::LineNumber, &number.to_string())?;
+    paint.styled_number(Role::LineNumber, number)?;
     paint.frame_char(' ')?;
-    paint.styled(Role::Gutter, "│")?;
+    match wall {
+      Wall::Source => paint.styled(Role::Gutter, "│")?,
+      Wall::Removed => paint.styled(Role::Deletion, "-")?,
+      Wall::Added => paint.styled(Role::Insertion, "+")?,
+    }
     paint.frame_char(' ')
+  }
+
+  fn suggestion_marker_field(&self, paint: &mut Painter<'_>, gutter: u64) -> fmt::Result {
+    self.annotation_field(paint, gutter)
   }
 
   /// The arrow, and the run that reaches it.
@@ -373,24 +393,29 @@ impl Presentation for Ariadne {
     paint.newline()
   }
 
-  /// Inside the frame, under a separator row of its own — and outside it when there is no frame.
-  ///
-  /// The other two say it once the frame has closed, so neither of them reads [`Drawn`]. Here the
-  /// frame has not closed yet and [`close_render`](Self::close_render) is what ends the report
-  /// below this, which is exactly why the empty case has to be told: a diagnostic that names no
-  /// position this renderer can draw has no frame around it, and a wall drawn here would belong to
-  /// one nothing opened.
-  fn help(&self, paint: &mut Painter<'_>, gutter: u64, help: &str, drawn: Drawn) -> fmt::Result {
-    match drawn {
-      Drawn::Blocks => {
+  /// Inside the frame, under a separator row when following a block — and outside it when no
+  /// block opened a frame.
+  fn note(
+    &self,
+    paint: &mut Painter<'_>,
+    gutter: u64,
+    row: FooterRow<'_>,
+    context: FooterContext,
+  ) -> fmt::Result {
+    match context {
+      FooterContext::AfterBlock => {
         self.rule(paint, gutter)?;
         self.annotation_field(paint, gutter)?;
       }
-      Drawn::Nothing => paint.frame("  ")?,
+      FooterContext::AfterNoteInFrame => {
+        self.annotation_field(paint, gutter)?;
+      }
+      FooterContext::AfterHeader => paint.frame("  ")?,
     }
-    paint.styled(Role::Help, "Help")?;
+    let role = row.kind.role();
+    paint.styled(role, row.kind.title())?;
     paint.frame(": ")?;
-    paint.styled(Role::Help, help)?;
+    paint.styled(role, row.text)?;
     paint.newline()
   }
 

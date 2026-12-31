@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - 2026-12-30
+## Unreleased
 
 - **Breaking (`tokora` feature):** The `tokora` adapter requires `tokora` 0.14 (which requires
   Rust 1.100; `painty` itself remains on Rust 1.95), whose label phrases, primary label, and help
@@ -9,8 +9,17 @@
   composed, such as "expected `HashSet<String>`", reaches the view like a literal one. Callers
   with the `tokora` feature enabled must implement `tokora` 0.14's `Diagnose`.
 - Added an opt-in pre-built line index (`LineIndex`, `LineIndexError`, `LineIndexBuf` under
-  `std`, and `Source::with_index`) so repeated diagnostic lookups and renders against the same
-  source text scan once and binary-search line starts instead of rescanning from the top.
+  `std` or `alloc`, and `Source::with_index`) so repeated diagnostic lookups and renders against
+  the same source text scan once and binary-search line starts instead of rescanning from the top.
+- Extended `Diagnostic` with ordered `Note`s (`NoteKind::{Note, Help}`), `Suggestion` / `Edit` /
+  `Applicability`, nested `related` diagnostics (bounded to depth 8 and 1,024 drawn), a rule `url`
+  (OSC 8 hyperlinks and optional `see` link line on `Terminal`, `<a>` anchors in HTML), and
+  `unnecessary` / `deprecated` flags; replaced `with_help` / `help()` with `with_notes` /
+  `notes()`; added `Role::{Note, Insertion, Deletion}` and `#[non_exhaustive]` on `PathSegment`
+  and `LineBreak`.
+- Added a fourth `notes` buffer parameter and `Adapted::notes_dropped` to `painty::tokora::adapt`.
+- Updated SVG stylesheet emission to include CSS rules only for roles used in the rendered image,
+  and captured messages across the entire drawn related-diagnostic tree in one pass.
 - Updated `unicode-width` to `=0.2.3` and `unicode-segmentation` to `=1.14.0` together on
   Unicode 18.0.0, re-surveying the placement and divergence tables.
 

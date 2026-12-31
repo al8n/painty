@@ -100,8 +100,15 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack clippy -p painty --feature-powerset --all-targets -- -D warnings
-        run: cargo hack clippy -p painty --feature-powerset --all-targets -- -D warnings
+      - name: cargo hack clippy -p painty --feature-powerset --exclude-features github,lsp,sarif --all-targets -- -D warnings
+        run: cargo hack clippy -p painty --feature-powerset --exclude-features github,lsp,sarif --all-targets -- -D warnings
+      - name: cargo clippy machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo clippy -p painty --no-default-features --features "$features" --all-targets -- -D warnings
+          done
+          cargo clippy -p painty --all-features --all-targets -- -D warnings
 
   build:
     name: build
@@ -127,8 +134,15 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack build -p painty --feature-powerset
-        run: cargo hack build -p painty --feature-powerset
+      - name: cargo hack build -p painty --feature-powerset --exclude-features github,lsp,sarif
+        run: cargo hack build -p painty --feature-powerset --exclude-features github,lsp,sarif
+      - name: cargo build machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo build -p painty --no-default-features --features "$features"
+          done
+          cargo build -p painty --all-features
 
   test:
     name: test
@@ -154,5 +168,12 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack test -p painty --feature-powerset
-        run: cargo hack test -p painty --feature-powerset
+      - name: cargo hack test -p painty --feature-powerset --exclude-features github,lsp,sarif
+        run: cargo hack test -p painty --feature-powerset --exclude-features github,lsp,sarif
+      - name: cargo test machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo test -p painty --no-default-features --features "$features"
+          done
+          cargo test -p painty --all-features

@@ -12,6 +12,36 @@ use crate::Severity;
 #[cfg(test)]
 mod tests;
 
+/// What a piece of source text is, to a language painty does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Syntax {
+  /// A language keyword.
+  Keyword,
+  /// A type name.
+  Type,
+  /// A function or method name.
+  Function,
+  /// A variable name.
+  Variable,
+  /// A field or property name.
+  Property,
+  /// A constant or boolean/null literal.
+  Constant,
+  /// An attribute, annotation, or directive.
+  Attribute,
+  /// A string or character literal.
+  String,
+  /// A numeric literal.
+  Number,
+  /// A comment.
+  Comment,
+  /// An operator.
+  Operator,
+  /// Punctuation.
+  Punctuation,
+}
+
 /// What a piece of rendered text **is**, rather than how it should look.
 ///
 /// # Why a theme maps roles and not escape codes
@@ -48,8 +78,16 @@ pub enum Role {
   SourceText,
   /// The line saying what the reader can do about it.
   Help,
+  /// An informational note line, a link line, or an omitted-diagnostics marker.
+  Note,
+  /// Text inserted by a suggestion, and its `+` markers.
+  Insertion,
+  /// Text removed by a suggestion, and its `-` markers.
+  Deletion,
   /// The stable machine identifier, `mylang::schema::duplicate-field`.
   Code,
+  /// A syntax-highlighted piece of source text.
+  Syntax(Syntax),
 }
 
 /// What a theme wants done with a [`Role`], in terms every medium can interpret.
@@ -242,7 +280,22 @@ pub struct Theme {
   line_number: Style,
   source_text: Style,
   help: Style,
+  note: Style,
+  insertion: Style,
+  deletion: Style,
   code: Style,
+  keyword: Style,
+  type_name: Style,
+  function: Style,
+  variable: Style,
+  property: Style,
+  constant: Style,
+  attribute: Style,
+  string: Style,
+  number: Style,
+  comment: Style,
+  operator: Style,
+  punctuation: Style,
 }
 
 impl Theme {
@@ -269,7 +322,22 @@ impl Theme {
       line_number: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightBlack)),
       source_text: Style::plain(),
       help: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightGreen)),
+      note: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightCyan)),
+      insertion: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightGreen)),
+      deletion: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightRed)),
       code: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightBlack)),
+      keyword: Style::plain().with_foreground(Color::Ansi16(Ansi16::Magenta)),
+      type_name: Style::plain().with_foreground(Color::Ansi16(Ansi16::Yellow)),
+      function: Style::plain().with_foreground(Color::Ansi16(Ansi16::Cyan)),
+      variable: Style::plain(),
+      property: Style::plain(),
+      constant: Style::plain().with_foreground(Color::Ansi16(Ansi16::Magenta)),
+      attribute: Style::plain().with_foreground(Color::Ansi16(Ansi16::Cyan)),
+      string: Style::plain().with_foreground(Color::Ansi16(Ansi16::Green)),
+      number: Style::plain().with_foreground(Color::Ansi16(Ansi16::Yellow)),
+      comment: Style::plain().with_foreground(Color::Ansi16(Ansi16::BrightBlack)),
+      operator: Style::plain(),
+      punctuation: Style::plain(),
     }
   }
 
@@ -288,9 +356,24 @@ impl Theme {
         .with_bold(),
       source_text: Style::plain().with_bold(),
       help: base.help.with_bold(),
+      note: base.note.with_bold(),
+      insertion: base.insertion.with_bold(),
+      deletion: base.deletion.with_bold(),
       code: Style::plain()
         .with_foreground(Color::Ansi16(Ansi16::BrightWhite))
         .with_bold(),
+      keyword: base.keyword.with_bold(),
+      type_name: base.type_name.with_bold(),
+      function: base.function.with_bold(),
+      variable: Style::plain().with_bold(),
+      property: Style::plain().with_bold(),
+      constant: base.constant.with_bold(),
+      attribute: base.attribute.with_bold(),
+      string: base.string.with_bold(),
+      number: base.number.with_bold(),
+      comment: base.comment.with_bold(),
+      operator: Style::plain().with_bold(),
+      punctuation: Style::plain().with_bold(),
       ..base
     }
   }
@@ -315,7 +398,22 @@ impl Theme {
       line_number: Style::plain(),
       source_text: Style::plain(),
       help: Style::plain(),
+      note: Style::plain(),
+      insertion: Style::plain(),
+      deletion: Style::plain(),
       code: Style::plain(),
+      keyword: Style::plain(),
+      type_name: Style::plain(),
+      function: Style::plain(),
+      variable: Style::plain(),
+      property: Style::plain(),
+      constant: Style::plain(),
+      attribute: Style::plain(),
+      string: Style::plain(),
+      number: Style::plain(),
+      comment: Style::plain(),
+      operator: Style::plain(),
+      punctuation: Style::plain(),
     }
   }
 
@@ -332,7 +430,22 @@ impl Theme {
       Role::LineNumber => self.line_number = style,
       Role::SourceText => self.source_text = style,
       Role::Help => self.help = style,
+      Role::Note => self.note = style,
+      Role::Insertion => self.insertion = style,
+      Role::Deletion => self.deletion = style,
       Role::Code => self.code = style,
+      Role::Syntax(Syntax::Keyword) => self.keyword = style,
+      Role::Syntax(Syntax::Type) => self.type_name = style,
+      Role::Syntax(Syntax::Function) => self.function = style,
+      Role::Syntax(Syntax::Variable) => self.variable = style,
+      Role::Syntax(Syntax::Property) => self.property = style,
+      Role::Syntax(Syntax::Constant) => self.constant = style,
+      Role::Syntax(Syntax::Attribute) => self.attribute = style,
+      Role::Syntax(Syntax::String) => self.string = style,
+      Role::Syntax(Syntax::Number) => self.number = style,
+      Role::Syntax(Syntax::Comment) => self.comment = style,
+      Role::Syntax(Syntax::Operator) => self.operator = style,
+      Role::Syntax(Syntax::Punctuation) => self.punctuation = style,
     }
     self
   }
@@ -357,7 +470,22 @@ impl Palette for Theme {
       Role::LineNumber => self.line_number,
       Role::SourceText => self.source_text,
       Role::Help => self.help,
+      Role::Note => self.note,
+      Role::Insertion => self.insertion,
+      Role::Deletion => self.deletion,
       Role::Code => self.code,
+      Role::Syntax(Syntax::Keyword) => self.keyword,
+      Role::Syntax(Syntax::Type) => self.type_name,
+      Role::Syntax(Syntax::Function) => self.function,
+      Role::Syntax(Syntax::Variable) => self.variable,
+      Role::Syntax(Syntax::Property) => self.property,
+      Role::Syntax(Syntax::Constant) => self.constant,
+      Role::Syntax(Syntax::Attribute) => self.attribute,
+      Role::Syntax(Syntax::String) => self.string,
+      Role::Syntax(Syntax::Number) => self.number,
+      Role::Syntax(Syntax::Comment) => self.comment,
+      Role::Syntax(Syntax::Operator) => self.operator,
+      Role::Syntax(Syntax::Punctuation) => self.punctuation,
     }
   }
 }

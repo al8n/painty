@@ -43,7 +43,7 @@ INTEGERS = {
 # The format this script was written against.  rustdoc's JSON schema is unstable, so a bump has to
 # fail loudly here rather than silently find nothing: a walk over a shape it does not recognise
 # reports an empty surface, and an empty surface passes every comparison that matters.
-EXPECTED_FORMAT_VERSION = 61
+EXPECTED_FORMAT_VERSION = 62
 
 # Every public item that carries a primitive integer, and which ones.  Derived by this script and
 # checked in, so that adding a public numeric fails until somebody writes it down here as well as
@@ -54,6 +54,11 @@ EXPECTED = {
     "Ansi16::to_rgb": ["u8"],
     "Color::Ansi256": ["u8"],
     "Color::Rgb": ["u8"],
+    "Diagnostic::max_related": ["usize"],
+    "Diagnostic::max_related_depth": ["usize"],
+    "Edit::new": ["u32"],
+    "Edit::source": ["u32"],
+    "Highlight::run": ["usize"],
     "LineCells::columns_for": ["u64"],
     "LineCells::default_tab_width": ["u64"],
     "LineCells::max_tab_width": ["u64"],
@@ -62,11 +67,16 @@ EXPECTED = {
     "LineCells::new": ["u64"],
     "LineCells::tab_width": ["u64"],
     "LineCells::width": ["u64"],
+    "Html::with_context_lines": ["u64"],
+    "Html::with_related_depth": ["usize"],
+    "Terminal::default_width": ["u64"],
     "Terminal::max_rendered_width": ["u64"],
     "Terminal::max_source_bytes": ["u64"],
     "Terminal::max_svg_message_bytes": ["u64"],
-    "Terminal::underline": ["u64"],
+    "Terminal::with_context_lines": ["u64"],
+    "Terminal::with_related_depth": ["usize"],
     "Terminal::with_tab_width": ["u64"],
+    "Terminal::with_width": ["u64"],
     "Line::char_count": ["u64"],
     "Line::column_at": ["u64", "usize"],
     "Line::number": ["u64"],
@@ -93,6 +103,7 @@ EXPECTED = {
     "Span::len": ["usize"],
     "Span::new": ["usize"],
     "Span::start": ["usize"],
+    "Suggestion::max_edits": ["usize"],
 }
 
 # Methods whose signature is a foreign trait's rather than painty's.  `Iterator::size_hint` returns

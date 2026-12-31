@@ -17,7 +17,7 @@ use core::fmt;
 
 use super::{ADVANCE, BASELINE, Document, LINE_HEIGHT, PAD, ROLES, ansi256_to_rgb, class};
 use crate::{
-  Ansi16, Color, Diagnostic, Label, Location, Role, Severity, Source, Span, Style, Theme,
+  Ansi16, Color, Diagnostic, Label, Location, Note, Role, Severity, Source, Span, Style, Theme,
   terminal::{ColorCapability, Input, Terminal, width::cells_from},
 };
 
@@ -254,6 +254,10 @@ fn corpus() -> Vec<(&'static str, Diagnostic<'static>, &'static [Input<'static>]
     Location::new(0, Span::new(28, 32)),
     "inside a joined 👩\u{200d}💻 sequence",
   )];
+  static HELP_RENAME: [Note<'static>; 1] = [Note::help("rename one of them")];
+  static HELP_CLUSTERS: [Note<'static>; 1] =
+    [Note::help("and a help line with 漢字 and e\u{301} in it")];
+  static HELP_NO_BLOCK: [Note<'static>; 1] = [Note::help("there is no block here")];
 
   std::vec![
     (
@@ -277,7 +281,7 @@ fn corpus() -> Vec<(&'static str, Diagnostic<'static>, &'static [Input<'static>]
       )
       .with_primary_label("redefined here")
       .with_labels(&SECOND)
-      .with_help("rename one of them"),
+      .with_notes(&HELP_RENAME),
       &ONE[..],
     ),
     (
@@ -324,13 +328,13 @@ fn corpus() -> Vec<(&'static str, Diagnostic<'static>, &'static [Input<'static>]
       )
       .with_primary_label("this literal, with a ☃\u{fe0f} in the label")
       .with_labels(&INSIDE)
-      .with_help("and a help line with 漢字 and e\u{301} in it"),
+      .with_notes(&HELP_CLUSTERS),
       &CLUSTER_INPUT[..],
     ),
     (
       "nothing drawable",
       Diagnostic::new("code", Severity::Error, &MESSAGE, Location::entire(0))
-        .with_help("there is no block here"),
+        .with_notes(&HELP_NO_BLOCK),
       &NONE[..],
     ),
   ]
@@ -349,6 +353,7 @@ fn hostile() -> (Diagnostic<'static>, &'static [Input<'static>]) {
     Location::new(0, Span::new(38, 47)),
     "</tspan>&<tspan>",
   )];
+  static NOTES: [Note<'static>; 1] = [Note::help("close the <tag> & move on")];
   (
     Diagnostic::new(
       "<code>&'\"</code>",
@@ -362,7 +367,7 @@ fn hostile() -> (Diagnostic<'static>, &'static [Input<'static>]) {
     // a run that already opened can be left half-written with room to close it.
     .with_primary_label("a label long enough that its first escaped piece will not fit &")
     .with_labels(&LABELS)
-    .with_help("close the <tag> & move on"),
+    .with_notes(&NOTES),
     &INPUTS[..],
   )
 }
@@ -541,10 +546,15 @@ fn the_capability_does_not_reach_the_image() {
   // The half the four-way comparison below is structurally unable to see: a narrowing applied to
   // the stylesheet would empty it for EVERY capability, and four identical empty documents agree.
   // `Terminal::plain()` is `ColorCapability::None`, which is exactly the rung that would take this
-  // away.
+  // away. `corpus()[1]` is a warning, so `.painty-warning` is in the stylesheet and `.painty-error`
+  // is omitted because the stylesheet carries only roles the image uses.
   assert!(
-    image.contains(".painty-error{fill:#ff0000;font-weight:bold}"),
+    image.contains(".painty-warning{fill:#ffff00;font-weight:bold}"),
     "the default capability took the palette out of the stylesheet: {image}"
+  );
+  assert!(
+    !image.contains(".painty-error{"),
+    "an unused role reached the stylesheet: {image}"
   );
   for capability in [
     ColorCapability::None,
@@ -980,6 +990,7 @@ fn a_scalar_xml_forbids_is_replaced_and_moves_nothing() {
     let help = std::format!("a help line with {hole} in it");
     let inputs = [Input::new(Source::new(&source)).with_origin("origin")];
     let labels = [Label::new(Location::new(0, Span::new(17, 19)), &label)];
+    let notes = [Note::help(&help)];
     let diagnostic = Diagnostic::new(
       "code",
       Severity::Error,
@@ -988,7 +999,7 @@ fn a_scalar_xml_forbids_is_replaced_and_moves_nothing() {
     )
     .with_primary_label(&label)
     .with_labels(&labels)
-    .with_help(&help);
+    .with_notes(&notes);
     as_svg(&Terminal::plain(), &diagnostic, &inputs)
   }
 
@@ -1077,6 +1088,7 @@ fn no_row_of_a_render_carries_a_tab() {
   static INPUTS: [Input<'static>; 1] = [Input::new(Source::new(TABBED))];
   const MESSAGE: &str = "a\tmessage\twith\ttabs";
   let labels = [Label::new(Location::new(0, Span::new(14, 24)), "a\tlabel")];
+  let notes = [Note::help("a\thelp\tline")];
   let diagnostic = Diagnostic::new(
     "co\tde",
     Severity::Error,
@@ -1085,7 +1097,7 @@ fn no_row_of_a_render_carries_a_tab() {
   )
   .with_primary_label("here\ttoo")
   .with_labels(&labels)
-  .with_help("a\thelp\tline");
+  .with_notes(&notes);
 
   for (style, terminal) in styles() {
     let image = as_svg(&terminal, &diagnostic, &INPUTS[..]);
@@ -1230,33 +1242,34 @@ fn the_capture_admits_exactly_the_ceiling_and_reports_what_it_refused() {
   // refuse the same write and return the same error, and they differ only in what was allocated on
   // the way. That is measured where allocation can be measured —
   // `the_svg_capture_refuses_a_message_before_it_allocates_it`, in `tests/writer_discipline.rs`.
-  use super::Captured;
+  use super::{CaptureError, Captured};
 
-  let mut captured = Captured::new(8);
+  let mut buf = String::new();
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abc").expect("three bytes fit under eight");
   fmt::Write::write_str(&mut captured, "defgh").expect("eight bytes are not past eight");
   assert_eq!(
     captured.whole(),
-    Ok(String::from("abcdefgh")),
+    Ok("abcdefgh"),
     "a capture filled to the ceiling did not hand back what it took"
   );
 
-  let mut captured = Captured::new(8);
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abcdefgh").expect("eight bytes are not past eight");
   fmt::Write::write_str(&mut captured, "i").expect_err("nine bytes are past eight");
   assert_eq!(
     captured.whole(),
-    Err(fmt::Error),
+    Err(CaptureError::TooLong),
     "a capture that refused a write handed back the truncation as a whole message"
   );
 
   // And the refusal is of the WRITE rather than of the byte past the ceiling: a fragment that
   // would cross is not split, because half a message is the truncation this refuses to perform.
-  let mut captured = Captured::new(8);
+  let mut captured = Captured::new(&mut buf, 8);
   fmt::Write::write_str(&mut captured, "abcdefghi").expect_err("nine bytes are past eight");
   assert_eq!(
     captured.whole(),
-    Err(fmt::Error),
+    Err(CaptureError::TooLong),
     "an oversized write was partly kept"
   );
 }
@@ -1301,4 +1314,18 @@ fn a_display_that_ignores_its_error_is_still_refused() {
     "the refused render still wrote {} bytes",
     out.len()
   );
+}
+
+#[test]
+fn every_role_has_a_distinct_class() {
+  for (i, &role) in ROLES.iter().enumerate() {
+    let name = class(role);
+    for &other in &ROLES[i + 1..] {
+      assert_ne!(
+        name,
+        class(other),
+        "{role:?} and {other:?} collided on CSS class `{name}`"
+      );
+    }
+  }
 }

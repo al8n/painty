@@ -28,11 +28,13 @@ UIs, is reserved and implements nothing.
 ### Caller text never steers the terminal
 
 Diagnostic text and the source it points into are caller-supplied, so every control character in
-either — the message, the code, the origin, a label, the help line, the excerpt — is replaced by a
-visible stand-in before it is written: ESC reads as `␛`, DEL as `␡`, and C1, which has no picture,
-as the replacement character. (A tab in source text is expanded to its tab stop instead.) This holds
-in every style and at every colour capability, including `ColorCapability::None`, which promises no
-escape sequences at all. A stand-in is one cell wide, so no marker moves.
+either — the message, the code, the origin, a label, a note, a link line, the excerpt — is replaced
+by a visible stand-in before it is written: ESC reads as `␛`, DEL as `␡`, and C1, which has no
+picture, as the replacement character. (A tab in source text is expanded to its tab stop instead.)
+This holds in every style and at every colour capability, including `ColorCapability::None`, which
+promises no escape sequences at all. A stand-in is one cell wide, so no marker moves. Clickable
+links (`with_hyperlinks`, HTML anchors) accept only `http://` and `https://` URI characters up to
+2,083 bytes, and OSC 8 is never emitted at `ColorCapability::None`.
 
 ## Overview
 
@@ -55,18 +57,20 @@ painty = { version = "0.1.0", features = ["terminal", "html"] }
 ### Describe a diagnostic
 
 A `Diagnostic` is borrowed data: a code, a severity, a message, a primary position, and optionally
-labels and a help line. A `Location` is an input number and a byte span (or `Location::entire`, for
-a whole input); the number indexes the list of inputs a renderer is given. Resolving a span against
-a `Source` needs no feature.
+labels, ordered notes (`Note::note` / `Note::help`), suggestions, related diagnostics, a rule URL,
+and unnecessary/deprecated flags. A `Location` is an input number and a byte span (or
+`Location::entire`, for a whole input); the number indexes the list of inputs a renderer is given.
+Resolving a span against a `Source` needs no feature.
 
 ```rust
-use painty::{Diagnostic, Label, Location, Severity, Source, Span};
+use painty::{Diagnostic, Label, Location, Note, Severity, Source, Span};
 
 let text = "type Widget {\n  width: Int\n  width: Int\n}\n";
 let source = Source::new(text);
 
 let message = format_args!("`{}` is defined twice", "width");
 let labels = [Label::new(Location::new(0, Span::new(16, 21)), "first defined here")];
+let notes = [Note::help("rename one of the two definitions")];
 
 let diagnostic = Diagnostic::new(
   "mylang::schema::duplicate-field",
@@ -75,7 +79,7 @@ let diagnostic = Diagnostic::new(
   Location::new(0, Span::new(29, 34)),
 )
 .with_labels(&labels)
-.with_help("rename one of the two definitions");
+.with_notes(&notes);
 
 let region = source.resolve(diagnostic.primary().span().unwrap());
 assert_eq!(region.text(), "width");
@@ -93,10 +97,11 @@ point into. `Terminal::plain()` draws in the `rustc` style with no colour.
 
 ```rust
 # #[cfg(feature = "terminal")] {
-use painty::{Diagnostic, Input, Location, Severity, Source, Span, terminal::Terminal};
+use painty::{Diagnostic, Input, Location, Note, Severity, Source, Span, terminal::Terminal};
 
 let text = "type Widget {\n  width: Int\n  width: Int\n}\n";
 let message = "`width` is defined twice";
+let notes = [Note::help("rename one of the two definitions")];
 let diagnostic = Diagnostic::new(
   "mylang::schema::duplicate-field",
   Severity::Error,
@@ -104,7 +109,7 @@ let diagnostic = Diagnostic::new(
   Location::new(0, Span::new(29, 34)),
 )
 .with_primary_label("redefined here")
-.with_help("rename one of the two definitions");
+.with_notes(&notes);
 
 let inputs = [Input::new(Source::new(text)).with_origin("widget.graphql")];
 
@@ -139,7 +144,7 @@ much colour as the output can carry. `ColorChoice` resolves the usual `NO_COLOR`
 it.
 
 ```rust
-# #[cfg(feature = "terminal")] {
+# #[cfg(all(feature = "terminal", feature = "std"))] {
 use painty::terminal::{CapturedEnvironment, ColorCapability, ColorChoice, Environment, Terminal};
 
 let captured = CapturedEnvironment::from_process();
@@ -159,10 +164,11 @@ embeds it decides what it looks like.
 
 ```rust
 # #[cfg(feature = "html")] {
-use painty::{Diagnostic, Input, Location, Severity, Source, Span, html::Html};
+use painty::{Diagnostic, Input, Location, Note, Severity, Source, Span, html::Html};
 
 let text = "type Widget {\n  width: Int\n  width: Int\n}\n";
 let message = "`width` is defined twice";
+let notes = [Note::help("rename one of the two definitions")];
 let diagnostic = Diagnostic::new(
   "mylang::schema::duplicate-field",
   Severity::Error,
@@ -170,7 +176,7 @@ let diagnostic = Diagnostic::new(
   Location::new(0, Span::new(29, 34)),
 )
 .with_primary_label("redefined here")
-.with_help("rename one of the two definitions");
+.with_notes(&notes);
 
 let mut out = String::new();
 Html::new()
@@ -196,13 +202,14 @@ buffers you supply, usually arrays on the stack.
 
 ```rust
 # #[cfg(all(feature = "tokora", feature = "terminal"))] {
-use painty::{Input, Label, Location, PathSegment, Source, terminal::Terminal, tokora::adapt};
+use painty::{Input, Label, Location, Note, PathSegment, Source, terminal::Terminal, tokora::adapt};
 use tokora::diagnostic::Diagnose;
 
 fn report(error: &dyn Diagnose, text: &str) -> (String, bool) {
   let mut labels = [Label::new(Location::entire(0), ""); 4];
   let mut path: [PathSegment<'_>; 4] = [PathSegment::Index(0); 4];
-  let adapted = adapt(error, &mut labels, &mut path);
+  let mut notes = [Note::help(""); 1];
+  let adapted = adapt(error, &mut labels, &mut path, &mut notes);
 
   let mut out = String::new();
   Terminal::plain()
@@ -215,9 +222,9 @@ fn report(error: &dyn Diagnose, text: &str) -> (String, bool) {
 
 A diagnostic carries nought to five labels in practice, so a small array is the expected shape.
 Anything past the end of a buffer is dropped, and the adapter says so rather than dropping it
-silently: `Adapted::is_complete` is `false` when either buffer was too small, and
-`labels_dropped` and `path_segments_dropped` say which. A caller with no labels or path passes
-`&mut []`.
+silently: `Adapted::is_complete` is `false` when any buffer was too small, and `labels_dropped`,
+`path_segments_dropped` and `notes_dropped` say which. A caller with no labels, path or notes
+passes `&mut []`.
 
 The adapter's work is bounded by your buffers and not by the diagnostic: it calls the label accessor
 at most `labels.len() + 1` times and the path accessor at most `path.len() + 1`, and it never calls
@@ -324,15 +331,22 @@ review.
 Each implemented output has a feature of its own, and the default configuration selects none of
 them: the crate is `no_std` and dependency-free until a caller asks for something.
 
-| feature     | implies    | pulls in                                           | what it turns on                                                                 |
-| ----------- | ---------- | -------------------------------------------------- | -------------------------------------------------------------------------------- |
-| *(default)* | —          | —                                                  | layer 2: resolution, `no_std`, no dependencies                                    |
-| `std`       | —          | —                                                  | anything needing the standard library                                             |
-| `terminal`  | `std`      | `unicode-width`, `unicode-segmentation`, `anstyle` | the terminal renderer: cell arithmetic, colour detection, ANSI                    |
-| `html`      | —          | —                                                  | the HTML renderer: escaping and CSS classes, still `no_std` and allocation-free   |
-| `svg`       | `terminal` | —                                                  | `Terminal::render_svg`: the same render, as an SVG image of a terminal            |
-| `model`     | —          | —                                                  | reserved; unimplemented                                                           |
-| `tokora`    | —          | `tokora`                                           | `painty::tokora`: an adapter from `tokora::diagnostic::Diagnose`                  |
+| feature     | implies    | pulls in                                           | what it turns on                                                                                   |
+| ----------- | ---------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| *(default)* | —          | —                                                  | layer 2: resolution, `no_std`, no dependencies                                                     |
+| `alloc`     | —          | —                                                  | heap support without `std`: owned `LineIndexBuf`                                                   |
+| `std`       | —          | —                                                  | `std::io::Write` adapters, process colour detection (`CapturedEnvironment`), and `LineIndexBuf`    |
+| `terminal`  | `alloc`    | `unicode-width`, `unicode-segmentation`, `anstyle` | the terminal renderer: cell arithmetic, `Scratch`, colour detection, ANSI (`no_std` with `alloc`)  |
+| `html`      | —          | —                                                  | the HTML renderer: escaping and CSS classes, still `no_std` and allocation-free                    |
+| `svg`       | `terminal` | —                                                  | `Terminal::render_svg`: the same render, as an SVG image of a terminal (`no_std` with `alloc`)     |
+| `model`     | —          | —                                                  | reserved; unimplemented                                                                            |
+| `tokora`    | —          | `tokora`                                           | `painty::tokora`: an adapter from `tokora::diagnostic::Diagnose`                                   |
+
+`std` and `alloc` are independent tiers: `std` does not imply `alloc`, and `terminal` requires only
+`alloc` so both `terminal` and `svg` build on bare-metal `no_std` targets. Process environment
+detection (`CapturedEnvironment` and `Environment::from_process`) and `std::io::Write` adapters
+(`render_io`, `render_io_with`, `render_svg_io`, `render_svg_io_with`, `Html::render_io`) activate
+when `std` is enabled.
 
 `terminal` takes `unicode-width` for display width and `unicode-segmentation` for UAX #29 grapheme
 clusters, because owning a Unicode table means owning a class of alignment bug for no gain. Both are

@@ -76,6 +76,10 @@
 //! | `painty-text` | the source itself | [`Role::SourceText`] |
 //! | `painty-primary`, `painty-secondary` | a marker, a connector, a label | [`Role::PrimaryLabel`], [`Role::SecondaryLabel`] |
 //! | `painty-help` | what the reader can do | [`Role::Help`] |
+//! | `painty-note` | an informational note, link line, or omitted marker | [`Role::Note`] |
+//! | `painty-insertion` | inserted text and `+` markers | [`Role::Insertion`] |
+//! | `painty-deletion` | removed text and `-` markers | [`Role::Deletion`] |
+//! | `painty-syntax-keyword`, `painty-syntax-type`, `painty-syntax-function`, `painty-syntax-variable`, `painty-syntax-property`, `painty-syntax-constant`, `painty-syntax-attribute`, `painty-syntax-string`, `painty-syntax-number`, `painty-syntax-comment`, `painty-syntax-operator`, `painty-syntax-punctuation` | syntax-highlighted source runs | [`Role::Syntax`] |
 //!
 //! # Two passes, because an SVG declares its size in its first element
 //!
@@ -123,9 +127,10 @@
 mod tests;
 
 use core::fmt;
+use std::string::String;
 
 use super::{paint::Surface, width::measured};
-use crate::{Color, Palette, Role, Severity, Style, escape::Escaped};
+use crate::{Color, Palette, Role, Severity, Style, Syntax, escape::Escaped};
 
 /// The cell width, in user units.
 ///
@@ -174,20 +179,60 @@ const fn class(role: Role) -> &'static str {
     Role::LineNumber => "painty-number",
     Role::SourceText => "painty-text",
     Role::Help => "painty-help",
+    Role::Note => "painty-note",
+    Role::Insertion => "painty-insertion",
+    Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
+    Role::Syntax(Syntax::Keyword) => "painty-syntax-keyword",
+    Role::Syntax(Syntax::Type) => "painty-syntax-type",
+    Role::Syntax(Syntax::Function) => "painty-syntax-function",
+    Role::Syntax(Syntax::Variable) => "painty-syntax-variable",
+    Role::Syntax(Syntax::Property) => "painty-syntax-property",
+    Role::Syntax(Syntax::Constant) => "painty-syntax-constant",
+    Role::Syntax(Syntax::Attribute) => "painty-syntax-attribute",
+    Role::Syntax(Syntax::String) => "painty-syntax-string",
+    Role::Syntax(Syntax::Number) => "painty-syntax-number",
+    Role::Syntax(Syntax::Comment) => "painty-syntax-comment",
+    Role::Syntax(Syntax::Operator) => "painty-syntax-operator",
+    Role::Syntax(Syntax::Punctuation) => "painty-syntax-punctuation",
   }
 }
 
-/// Every role the stylesheet is written for.
-///
-/// A list rather than something derived, because there is nothing to derive it from: a `match` is
-/// total over a type and cannot be iterated, so [`class`] cannot produce this and this cannot
-/// prove [`class`] total. The two directions are covered by two different things and it is worth
-/// being exact about which: a role ADDED to [`Role`] fails to compile in [`class`], and a role
-/// added to [`class`] but left out of here reaches the document with no rule — which
-/// `every_class_the_document_uses_is_one_the_stylesheet_knows` reads off the finished document
-/// rather than off this array.
-const ROLES: [Role; 10] = [
+/// Bitmask position for one [`Role`], used by [`Extent`] so the stylesheet emits rules only for
+/// roles the image actually uses.
+const fn role_bit(role: Role) -> u64 {
+  let index = match role {
+    Role::Severity(Severity::Error) => 0,
+    Role::Severity(Severity::Warning) => 1,
+    Role::Severity(Severity::Advice) => 2,
+    Role::PrimaryLabel => 3,
+    Role::SecondaryLabel => 4,
+    Role::Gutter => 5,
+    Role::LineNumber => 6,
+    Role::SourceText => 7,
+    Role::Help => 8,
+    Role::Note => 9,
+    Role::Insertion => 10,
+    Role::Deletion => 11,
+    Role::Code => 12,
+    Role::Syntax(Syntax::Keyword) => 13,
+    Role::Syntax(Syntax::Type) => 14,
+    Role::Syntax(Syntax::Function) => 15,
+    Role::Syntax(Syntax::Variable) => 16,
+    Role::Syntax(Syntax::Property) => 17,
+    Role::Syntax(Syntax::Constant) => 18,
+    Role::Syntax(Syntax::Attribute) => 19,
+    Role::Syntax(Syntax::String) => 20,
+    Role::Syntax(Syntax::Number) => 21,
+    Role::Syntax(Syntax::Comment) => 22,
+    Role::Syntax(Syntax::Operator) => 23,
+    Role::Syntax(Syntax::Punctuation) => 24,
+  };
+  1u64 << index
+}
+
+/// Every role the stylesheet may write a rule for, in output order.
+const ROLES: [Role; 25] = [
   Role::Severity(Severity::Error),
   Role::Severity(Severity::Warning),
   Role::Severity(Severity::Advice),
@@ -197,7 +242,22 @@ const ROLES: [Role; 10] = [
   Role::LineNumber,
   Role::SourceText,
   Role::Help,
+  Role::Note,
+  Role::Insertion,
+  Role::Deletion,
   Role::Code,
+  Role::Syntax(Syntax::Keyword),
+  Role::Syntax(Syntax::Type),
+  Role::Syntax(Syntax::Function),
+  Role::Syntax(Syntax::Variable),
+  Role::Syntax(Syntax::Property),
+  Role::Syntax(Syntax::Constant),
+  Role::Syntax(Syntax::Attribute),
+  Role::Syntax(Syntax::String),
+  Role::Syntax(Syntax::Number),
+  Role::Syntax(Syntax::Comment),
+  Role::Syntax(Syntax::Operator),
+  Role::Syntax(Syntax::Punctuation),
 ];
 
 /// The concrete colour an SVG has to name for a colour ANSI only names.
@@ -261,6 +321,8 @@ pub(super) struct Extent {
   column: u64,
   widest: u64,
   rows: u64,
+  role: Option<Role>,
+  used_roles: u64,
 }
 
 impl Extent {
@@ -269,21 +331,23 @@ impl Extent {
       column: 0,
       widest: 0,
       rows: 0,
+      role: None,
+      used_roles: 0,
     }
   }
 
-  /// The widest row and how many rows there are, counting a last row the render did not end with a
-  /// break.
-  pub(super) const fn finish(self) -> (u64, u64) {
+  /// The widest row, how many rows there are (counting a last row the render did not end with a
+  /// break), and the bitmask of roles that actually emitted at least one unit.
+  pub(super) const fn finish(self) -> (u64, u64, u64) {
     if self.column == 0 {
-      return (self.widest, self.rows);
+      return (self.widest, self.rows, self.used_roles);
     }
     let widest = if self.column > self.widest {
       self.column
     } else {
       self.widest
     };
-    (widest, self.rows.saturating_add(1))
+    (widest, self.rows.saturating_add(1), self.used_roles)
   }
 
   const fn break_row(&mut self) {
@@ -312,15 +376,20 @@ impl fmt::Write for Extent {
 }
 
 impl Surface for Extent {
-  fn open(&mut self, _role: Role, _style: Style) -> fmt::Result {
+  fn open(&mut self, role: Role, _style: Style) -> fmt::Result {
+    self.role = Some(role);
     Ok(())
   }
 
   fn close(&mut self, _role: Role, _style: Style) -> fmt::Result {
+    self.role = None;
     Ok(())
   }
 
   fn advance(&mut self, _text: &str, cells: u64) -> fmt::Result {
+    if let Some(role) = self.role {
+      self.used_roles |= role_bit(role);
+    }
     self.column = self.column.saturating_add(cells);
     Ok(())
   }
@@ -642,6 +711,16 @@ impl fmt::Write for Representable<'_> {
   }
 }
 
+/// Why [`Captured`] refused a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureError {
+  /// The formatted message exceeded
+  /// [`Terminal::max_svg_message_bytes`](super::Terminal::max_svg_message_bytes).
+  TooLong,
+  /// The allocator refused memory while growing the capture buffer.
+  OutOfMemory,
+}
+
 /// The caller's message, formatted once and held for the second pass — and refused before it can
 /// be held unbounded.
 ///
@@ -698,61 +777,93 @@ impl fmt::Write for Representable<'_> {
 /// The three compose to: capacity is at most the ceiling, total copying is linear in what was
 /// kept, and neither a message past the ceiling nor an allocator that says no can end the process.
 ///
-/// # One error for two causes, deliberately
+/// # Distinguishing the two refusal causes internally
 ///
-/// A message past the ceiling and an allocation that failed under it both return [`fmt::Error`]
-/// with nothing written to the writer, and they are not distinguished. [`fmt::Error`] carries no
-/// payload, so separating them means changing what
-/// [`Terminal::render_svg`](super::Terminal::render_svg) returns — a decision across the whole
-/// rendering surface rather than a property of this capture.
-///
-/// It is also the honest shape. The two causes have the same contract, the same remedy and the same
-/// discriminator: `out` untouched, nothing rendered, and a shorter message is what makes either one
-/// succeed. What the caller must not conclude is the converse — that a message under the ceiling
-/// always renders. The ceiling bounds what this will *attempt*; whether the allocator can serve it
-/// is the machine's answer, and that one arrives as the same `Err` rather than as a crash.
+/// A message past the ceiling records [`CaptureError::TooLong`] and a failed allocation under it
+/// records [`CaptureError::OutOfMemory`], both with nothing written to `out`. On [`fmt::Write`]
+/// entry points ([`Terminal::render_svg`](super::Terminal::render_svg) and
+/// [`Terminal::render_svg_with`](super::Terminal::render_svg_with)) both collapse to
+/// [`fmt::Error`] because [`fmt::Error`] carries no payload. On `std::io::Write` entry points they
+/// map to `std::io::ErrorKind::InvalidInput` and `std::io::ErrorKind::OutOfMemory` respectively.
 ///
 /// # A refusal has to survive a `Display` that ignores it
 ///
-/// [`overflowed`](Self::overflowed) exists because the [`fmt::Error`] this returns is not enough on
-/// its own. A `Display` implementation is free to discard the error its formatter hands back and
-/// return `Ok`, and `core::fmt::write` reports what the `Display` returned — so a caller that
-/// ignores errors would leave this holding a **truncated** message that the render then draws as
-/// though it were whole. A diagnostic that silently drops the part its author wrote is the failure
-/// this crate exists to prevent, so the refusal is recorded here and read back by
-/// [`whole`](Self::whole) rather than trusted to propagate.
-pub(super) struct Captured {
-  text: String,
+/// `refused` exists because the [`fmt::Error`] returned from [`fmt::Write::write_str`] is not
+/// enough on its own. A `Display` implementation is free to discard the error its formatter hands
+/// back and return `Ok`, and `core::fmt::write` reports what the `Display` returned — so a caller
+/// that ignores errors would leave this holding a **truncated** message that the render then draws
+/// as though it were whole. A diagnostic that silently drops the part its author wrote is the
+/// failure this crate exists to prevent, so the first refusal cause is recorded here and checked by
+/// [`check_step`](Self::check_step) before trusting `Display`'s return value.
+pub(super) struct Captured<'a> {
+  text: &'a mut String,
   /// The most this may ever hold, and — because the growth below is clamped to it — the most it
   /// may ever have reserved.
   ceiling: usize,
-  /// Whether a write was ever refused, for either reason — see the type's documentation.
-  refused: bool,
+  /// The first reason a write was refused, sticky across a `Display` that ignores errors.
+  refused: Option<CaptureError>,
 }
 
-impl Captured {
-  pub(super) const fn new(ceiling: usize) -> Self {
+impl<'a> Captured<'a> {
+  pub(super) fn new(text: &'a mut String, ceiling: usize) -> Self {
+    text.clear();
     Self {
-      text: String::new(),
+      text,
       ceiling,
-      refused: false,
+      refused: None,
     }
   }
 
-  /// What was captured, or [`fmt::Error`] if any of it was refused.
-  pub(super) fn whole(self) -> Result<String, fmt::Error> {
-    if self.refused {
+  /// Checks one formatted message against `formatted`, preferring any sticky refusal over
+  /// `Display`'s return value, and returns the end byte offset of the captured text so far.
+  pub(super) fn check_step(
+    &mut self,
+    formatted: fmt::Result,
+  ) -> Result<usize, super::render::RenderError> {
+    match self.refused {
+      Some(CaptureError::TooLong) => {
+        self.text.clear();
+        Err(super::render::RenderError::MessageTooLarge)
+      }
+      Some(CaptureError::OutOfMemory) => {
+        self.text.clear();
+        Err(super::render::RenderError::OutOfMemory)
+      }
+      None => {
+        if formatted.is_err() {
+          self.text.clear();
+          return Err(super::render::RenderError::Format);
+        }
+        Ok(self.text.len())
+      }
+    }
+  }
+
+  /// Finishes the capture and hands back the concatenated captured messages.
+  pub(super) fn into_str(self) -> &'a str {
+    self.text.as_str()
+  }
+
+  /// What was captured, or the sticky refusal reason, for unit tests inspecting `Captured`.
+  #[cfg(test)]
+  pub(super) fn whole(self) -> Result<&'a str, CaptureError> {
+    if let Some(reason) = self.refused {
+      self.text.clear();
+      return Err(reason);
+    }
+    Ok(self.text.as_str())
+  }
+}
+
+impl fmt::Write for Captured<'_> {
+  fn write_str(&mut self, text: &str) -> fmt::Result {
+    if self.refused.is_some() {
       return Err(fmt::Error);
     }
-    Ok(self.text)
-  }
-}
 
-impl fmt::Write for Captured {
-  fn write_str(&mut self, text: &str) -> fmt::Result {
     // Before the append and not after it — see the type's documentation.
     if text.len() > self.ceiling - self.text.len() {
-      self.refused = true;
+      self.refused = Some(CaptureError::TooLong);
       return Err(fmt::Error);
     }
 
@@ -774,7 +885,7 @@ impl fmt::Write for Captured {
         .try_reserve_exact(target - self.text.len())
         .is_err()
       {
-        self.refused = true;
+        self.refused = Some(CaptureError::OutOfMemory);
         return Err(fmt::Error);
       }
     }
@@ -818,6 +929,7 @@ pub(super) fn open_document(
   out: &mut impl fmt::Write,
   cells: u64,
   rows: u64,
+  used_roles: u64,
   palette: &dyn Palette,
 ) -> fmt::Result {
   let width = cells.saturating_mul(ADVANCE).saturating_add(PAD * 2);
@@ -830,7 +942,9 @@ pub(super) fn open_document(
     "<style>\ntext{{font-family:{FONT_STACK};font-size:{FONT_SIZE}px}}\n"
   ))?;
   for role in ROLES {
-    rule(out, role, palette.style(role))?;
+    if used_roles & role_bit(role) != 0 {
+      rule(out, role, palette.style(role))?;
+    }
   }
   out.write_str("</style>\n")
 }

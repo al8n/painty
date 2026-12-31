@@ -1,3 +1,5 @@
+use std::{borrow::ToOwned, format, string::String, vec, vec::Vec};
+
 use super::LineCells;
 use crate::{Source, Span};
 
@@ -841,9 +843,10 @@ fn rendering_is_total() {
     ),
   ];
 
+  let notes = [crate::Note::help("do this")];
   for (text, primary, why) in cases {
     let bare = Diagnostic::new("mylang::test::rule", Severity::Advice, &message, primary);
-    for diagnostic in [bare, bare.with_primary_label("here").with_help("do this")] {
+    for diagnostic in [bare, bare.with_primary_label("here").with_notes(&notes)] {
       let out = render(&diagnostic, text);
       assert!(!out.is_empty(), "{why}: nothing was written");
       assert!(out.ends_with('\n'), "{why}: no trailing newline\n{out:?}");
@@ -1142,27 +1145,30 @@ fn a_ceiling_stops_the_walk_where_a_whole_unit_stops() {
   let cells = measured("\t\t\t\t", 4);
   assert_eq!(cells.width(), 16);
   // The stop is reported in BYTES, which is the unit the row is replayed to. One tab is one byte
-  // and four cells, so a stop of `n` bytes is `4n` cells and the two are the same statement.
+  // and four cells, and any trailing `…` takes one cell inside the width budget.
   for (limit, tabs, elided) in [
     (16, 4, false),
     (15, 3, true),
     (13, 3, true),
-    (12, 3, true),
+    (12, 2, true),
     (11, 2, true),
     (3, 0, true),
     (0, 0, true),
   ] {
     let (_, row) = one_mark(&cells, Span::new(0, 4), cells_only(limit));
     assert_eq!(
-      (row.drawn_end, row.elided),
+      (row.drawn_end, row.elided()),
       (tabs, elided),
       "a ceiling of {limit} cells over four four-cell tabs"
     );
-    assert!(
-      row.drawn_end as u64 * 4 <= limit,
-      "a ceiling of {limit} let {} cells through",
-      row.drawn_end * 4
-    );
+    if limit >= 1 {
+      let total_cells =
+        row.drawn_end as u64 * 4 + u64::from(row.left_elided) + u64::from(row.right_elided);
+      assert!(
+        total_cells <= limit,
+        "a ceiling of {limit} let {total_cells} cells through"
+      );
+    }
   }
 
   // And a span reaching past the drawn text is marked over the elision cell, which sits at
@@ -1172,9 +1178,24 @@ fn a_ceiling_stops_the_walk_where_a_whole_unit_stops() {
   assert_eq!(row.drawn_end, 2, "two whole tabs fit under eleven cells");
   assert_eq!(columns, 1..10, "the mark does not reach the `…` cell");
 
-  // A span that begins past the window has nowhere of its own, so it anchors on that same cell.
-  let (columns, _) = one_mark(&cells, Span::new(3, 4), cells_only(11));
-  assert_eq!(columns, 9..10);
+  // A single span at the end of the line windows to the right end with a leading `…` (col 1):
+  // tab 2 expands from column 2 to 5 (3 cells), tab 3 from 5 to 9 (4 cells), total 8 <= 11.
+  let (columns, row) = one_mark(&cells, Span::new(3, 4), cells_only(11));
+  assert_eq!((row.drawn_start, row.drawn_end), (2, 4));
+  assert!(row.left_elided && !row.right_elided);
+  assert_eq!(columns, 5..9);
+
+  // When an earlier mark anchors the window at the start of the line, a second span beginning past
+  // the window has nowhere of its own, so it anchors on the trailing `…` cell.
+  let mut marks = [
+    super::width::Mark::new(Span::new(0, 1), ()),
+    super::width::Mark::new(Span::new(3, 4), ()),
+  ];
+  let row = cells.place_marks(&mut marks, cells_only(11));
+  assert_eq!((row.drawn_start, row.drawn_end), (0, 2));
+  assert!(!row.left_elided && row.right_elided);
+  assert_eq!(marks[0].columns(), 1..5);
+  assert_eq!(marks[1].columns(), 9..10);
 }
 
 /// Where a terminal paints each cluster of a line, written from the terminal side.
@@ -1660,7 +1681,7 @@ fn a_zero_width_run_is_stopped_by_the_byte_budget_and_by_nothing_else() {
   // Under a cell ceiling alone the walk reaches the end, which is exactly the hole.
   let (_, unstopped) = one_mark(&cells, Span::new(0, 3), cells_only(4_096));
   assert!(
-    !unstopped.elided,
+    !unstopped.elided(),
     "a cell ceiling cannot stop a line of no cells, and this test would be proving nothing"
   );
   assert_eq!(unstopped.drawn_end, zero_width.len());
@@ -1671,7 +1692,7 @@ fn a_zero_width_run_is_stopped_by_the_byte_budget_and_by_nothing_else() {
     bytes: 900,
   };
   let (_, stopped) = one_mark(&cells, Span::new(0, 3), budget);
-  assert!(stopped.elided, "the byte budget did not stop the walk");
+  assert!(stopped.elided(), "the byte budget did not stop the walk");
   assert!(
     stopped.drawn_end <= 900,
     "the walk examined {} bytes against a budget of 900",
@@ -1705,7 +1726,7 @@ fn a_combining_mark_run_is_bounded_the_same_way() {
   };
   let (_, row) = one_mark(&cells, Span::new(0, 1), budget);
   assert!(
-    row.elided,
+    row.elided(),
     "a twenty-kilobyte cluster passed a nine-hundred-byte budget"
   );
   assert!(
@@ -2384,8 +2405,8 @@ fn opens_in_margin(source: Source<'_>, span: Span) -> bool {
 
 /// The cells one span's ENDS occupy, whatever the style draws them with.
 ///
-/// Layer 2 decides the lines and the ends; [`Terminal::underline`] decides the cells, and it is the
-/// public entry the hand-written `PLACEMENTS` table already holds to the cell grid. The two
+/// Layer 2 decides the lines and the ends; `Terminal::underline` decides the cells, and it is the
+/// test helper the hand-written `PLACEMENTS` table already holds to the cell grid. The two
 /// dimensions are separated on purpose: what this oracle must not share with the renderer is how
 /// rows and ends are ASSIGNED, and that comes from `Region::lines` rather than from the walk the
 /// renderer uses — which `walking_a_set_of_spans_answers_what_resolving_each_one_does` holds it to.
@@ -2717,23 +2738,21 @@ fn opening_row(rendered: &str) -> (String, Vec<usize>) {
 #[test]
 fn an_opening_the_row_does_not_draw_is_marked_rather_than_compacted() {
   // The compact opening trades a span's start MARKER for a `/` in the margin, and that trade is
-  // only a saving when the cell the marker would have gone on is on the page. Behind a prefix wider
-  // than the row, it is not: the reader is left with a `/` and nothing at all pointing into the
-  // row, for a span whose opening the renderer never drew.
+  // only valid when column 1 of the line is drawn and the opening is visible there. Behind a
+  // prefix wider than the row, two distinct situations arise:
   //
-  // Both halves of the defect are pinned, and the second is why each prefix is rendered twice. The
-  // suppression was decided by `alone` — one anchor on the line — so an unrelated label on that
-  // same line turned it off and the span suddenly acquired a start marker at the elision cell. The
-  // marked set moved for a reason that is not about either span's endpoints. Here the pair must
-  // agree: the unrelated label adds its own cell and moves nothing.
+  // 1. When the opening itself anchors the window, the row is left-elided (`…` at column 1) and
+  //    draws `open` near the right edge — it must NOT compact into `/` in the margin, and adding
+  //    an unrelated secondary label at column 1 must keep the row and `open`'s marker steady.
+  // 2. When an earlier primary label at byte 0 anchors the window at column 1, `open` is past the
+  //    trailing `…` and never drawn at all — it must NOT compact into `/` and must mark the
+  //    trailing `…`.
   for (prefix, why) in overrunning_prefixes() {
     let text = format!("{prefix}open\nclose\n");
     let opens = Span::new(
       prefix.len(),
       text.find("close").expect("closes") + "close".len(),
     );
-    // Inside the indentation, so it is a mark on line 1 and nothing else: what it exists to do is
-    // make `alone` false.
     let unrelated = Span::new(0, 1);
 
     let mut rows = Vec::new();
@@ -2745,28 +2764,54 @@ fn an_opening_the_row_does_not_draw_is_marked_rather_than_compacted() {
         .chars()
         .position(|c| c == '\u{2026}')
         .unwrap_or_else(|| panic!("the premise: the row for {why} was not cut"));
+      let open_byte = source
+        .find("open")
+        .unwrap_or_else(|| panic!("the windowed row for {why} did not draw `open`: {source:?}"));
+      let open_at = source[..open_byte].chars().count();
       assert!(
         source.starts_with(FIELD),
-        "the opening was compacted onto a row that stops at {ellipsis}, or the geometry moved: \
-         {why}"
+        "a left-elided opening was compacted into `/`, or the geometry moved: {why}"
       );
-      // The marker is under the `…`, which is where the rest of the line went and so is where a
-      // reader is told to look for the opening.
+      assert_eq!(
+        ellipsis,
+        FIELD.len(),
+        "expected leading `…` at column 1 for {why}: {source:?}"
+      );
       assert_eq!(
         markers,
         if shared {
-          vec![FIELD.len(), ellipsis]
+          vec![ellipsis, open_at]
         } else {
-          vec![ellipsis]
+          vec![open_at]
         },
         "{why}, {}an unrelated label",
         if shared { "with " } else { "without " }
       );
-      rows.push((source.len(), ellipsis));
+      rows.push((source.len(), ellipsis, open_at));
     }
-    // Not the assertion above restated: that one holds each render to the cell the span resolves
-    // to, this one holds the ROW steady, so the pair cannot agree by both having moved.
     assert_eq!(rows[0], rows[1], "the row itself moved: {why}");
+
+    // When `unrelated` is primary at byte 0, the window stays at column 1 and `opens` is past the
+    // trailing `…`, so `opens` is not drawn at all and marks the trailing `…` instead of `/`.
+    let rendered = render_spans(Style::Rustc, &text, &[unrelated, opens]);
+    let (source, markers) = opening_row(&rendered);
+    let ellipsis = source
+      .chars()
+      .position(|c| c == '\u{2026}')
+      .unwrap_or_else(|| panic!("the premise: the row for {why} was not cut"));
+    assert!(
+      source.starts_with(FIELD),
+      "an undrawn opening was compacted into `/`: {why}"
+    );
+    assert!(
+      !source.contains("open"),
+      "the premise: `open` should sit past the trailing cut when byte 0 anchors the window: {why}"
+    );
+    assert_eq!(
+      markers,
+      vec![FIELD.len(), ellipsis],
+      "an undrawn opening behind a primary label at byte 0 should mark the trailing `…`: {why}"
+    );
   }
 }
 
@@ -3080,7 +3125,13 @@ impl Recorder {
 }
 
 impl super::present::Presentation for Recorder {
-  fn header(&self, _: &mut super::paint::Painter<'_>, _: &Diagnostic<'_>) -> core::fmt::Result {
+  fn header(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: &Diagnostic<'_>,
+    _: &dyn core::fmt::Display,
+    _: Option<&str>,
+  ) -> core::fmt::Result {
     Ok(())
   }
 
@@ -3098,7 +3149,21 @@ impl super::present::Presentation for Recorder {
     Ok(())
   }
 
-  fn line_field(&self, _: &mut super::paint::Painter<'_>, _: u64, _: u64) -> core::fmt::Result {
+  fn line_field(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: u64,
+    _: u64,
+    _: super::present::Wall,
+  ) -> core::fmt::Result {
+    Ok(())
+  }
+
+  fn suggestion_marker_field(
+    &self,
+    _: &mut super::paint::Painter<'_>,
+    _: u64,
+  ) -> core::fmt::Result {
     Ok(())
   }
 
@@ -3167,12 +3232,12 @@ impl super::present::Presentation for Recorder {
     Ok(())
   }
 
-  fn help(
+  fn note(
     &self,
     _: &mut super::paint::Painter<'_>,
     _: u64,
-    _: &str,
-    _: super::present::Drawn,
+    _: super::present::FooterRow<'_>,
+    _: super::present::FooterContext,
   ) -> core::fmt::Result {
     Ok(())
   }
@@ -3539,4 +3604,101 @@ fn the_elision_turns_over_between_six_lines_and_seven() {
       "a span of {lines} lines draws {drawn} source rows\n{out}"
     );
   }
+}
+
+#[test]
+fn pending_ends_min_heap_drains_in_ascending_order() {
+  let mut heap = super::render::PendingEnds::new();
+  let items = [
+    (40, 2),
+    (10, 5),
+    (10, 1),
+    (25, 0),
+    (10, 3),
+    (5, 9),
+    (40, 1),
+    (17, 4),
+    (1, 0),
+    (99, 7),
+    (17, 2),
+  ];
+  for item in items {
+    heap.try_push(item).expect("push succeeds");
+  }
+  let mut drained = Vec::new();
+  while let Some(next) = heap.pop() {
+    drained.push(next);
+  }
+  let mut expected = items.to_vec();
+  expected.sort();
+  assert_eq!(drained, expected);
+
+  heap.try_push((3, 0)).expect("push succeeds");
+  heap.try_push((1, 2)).expect("push succeeds");
+  heap.clear();
+  assert_eq!(heap.peek(), None);
+  assert_eq!(heap.pop(), None);
+  heap.try_push((7, 1)).expect("push succeeds");
+  heap.try_push((2, 4)).expect("push succeeds");
+  assert_eq!(heap.pop(), Some((2, 4)));
+  assert_eq!(heap.pop(), Some((7, 1)));
+  assert_eq!(heap.pop(), None);
+}
+
+#[test]
+fn scratch_debug_default_and_clear() {
+  let mut scratch = super::Scratch::default();
+  assert!(!format!("{scratch:?}").is_empty());
+  scratch.clear();
+  let fresh = super::Scratch::new();
+  assert!(!format!("{fresh:?}").is_empty());
+}
+
+#[test]
+fn the_geometry_costs_the_window_and_not_the_line() {
+  // Interleave small (1 MB) and large (8 MB) batches ten times and compare the minimum of each,
+  // cancelling machine speed and isolating scheduling jitter on contended runners.
+  const BATCHES: usize = 10;
+
+  let small_text = format!("{}\n", "a".repeat(1_000_000));
+  let large_text = format!("{}\n", "a".repeat(8_000_000));
+  let small_source = Source::new(&small_text);
+  let large_source = Source::new(&large_text);
+  let small_region = small_source.resolve(Span::new(1_000_000 - 10, 1_000_000 - 5));
+  let large_region = large_source.resolve(Span::new(8_000_000 - 10, 8_000_000 - 5));
+  let small_line = small_region.lines().next().expect("a line");
+  let large_line = large_region.lines().next().expect("a line");
+  let terminal = Terminal::plain();
+
+  // Warm both code paths and pages before sampling.
+  let _ = core::hint::black_box(terminal.underline(small_line));
+  let _ = core::hint::black_box(terminal.underline(large_line));
+
+  let mut small_min = core::time::Duration::MAX;
+  let mut large_min = core::time::Duration::MAX;
+  for _ in 0..BATCHES {
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+      core::hint::black_box(terminal.underline(core::hint::black_box(small_line)));
+    }
+    small_min = small_min.min(started.elapsed());
+
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+      core::hint::black_box(terminal.underline(core::hint::black_box(large_line)));
+    }
+    large_min = large_min.min(started.elapsed());
+  }
+
+  assert!(
+    small_min > core::time::Duration::from_micros(50),
+    "the smaller measurement is {small_min:?}, too close to the timer to divide by"
+  );
+
+  let growth = large_min.as_secs_f64() / small_min.as_secs_f64();
+  assert!(
+    growth < 3.0,
+    "eight times the line cost {growth:.2} times the geometry ({small_min:?} then {large_min:?}) — \
+     the walk is following the line rather than stopping at the window"
+  );
 }

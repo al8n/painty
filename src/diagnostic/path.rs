@@ -26,6 +26,7 @@
 /// assert_eq!(rendered, ["heroes", "2", "name"]);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PathSegment<'a> {
   /// A response key — a field's alias where it has one, otherwise its name.
   Field(&'a str),
