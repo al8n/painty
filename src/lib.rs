@@ -31,6 +31,8 @@ mod io;
 mod link;
 #[cfg(any(feature = "terminal", feature = "html"))]
 mod related;
+#[cfg(any(feature = "terminal", feature = "html"))]
+mod suggest;
 
 #[cfg(feature = "html")]
 #[cfg_attr(docsrs, doc(cfg(feature = "html")))]

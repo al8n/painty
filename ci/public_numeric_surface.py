@@ -102,6 +102,7 @@ EXPECTED = {
     "Span::len": ["usize"],
     "Span::new": ["usize"],
     "Span::start": ["usize"],
+    "Suggestion::max_edits": ["usize"],
 }
 
 # Methods whose signature is a foreign trait's rather than painty's.  `Iterator::size_hint` returns

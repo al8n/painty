@@ -61,6 +61,9 @@ impl<'a> Edit<'a> {
 }
 
 /// A suggested change: a sentence explaining what to do, and the [`Edit`]s that do it.
+///
+/// A suggestion carrying more than [`Suggestion::max_edits`] edits does not fit and is drawn as
+/// its message alone in every output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Suggestion<'a> {
   message: &'a str,
@@ -107,5 +110,15 @@ impl<'a> Suggestion<'a> {
   #[must_use]
   pub const fn applicability(&self) -> Applicability {
     self.applicability
+  }
+
+  /// How many edits one suggestion may carry before outputs draw its message alone.
+  ///
+  /// A suggestion with more edits than this ceiling does not fit and is rendered as its message
+  /// alone in every output.
+  #[inline]
+  #[must_use]
+  pub const fn max_edits() -> usize {
+    1_024
   }
 }

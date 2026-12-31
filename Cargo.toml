@@ -84,6 +84,10 @@ required-features = ["terminal", "html"]
 name = "link"
 required-features = ["terminal", "html"]
 
+[[test]]
+name = "suggestions"
+required-features = ["terminal", "html"]
+
 # The example writes the goldens the test above compares against, so the two carry the same
 # requirement. Without it, a feature set that omits `svg` still builds the example and fails on a
 # `render_svg` that is not there — which is how CI first went red on this branch.

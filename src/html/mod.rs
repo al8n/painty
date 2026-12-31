@@ -93,6 +93,8 @@
 //! | `painty-help` | a `<p>` | what the reader can do — [`Role::Help`] |
 //! | `painty-note` | a `<p>` | an informational note — [`Role::Note`] |
 //! | `painty-suggestion` | a `<section>` | one suggested code change |
+//! | `painty-removed` | a row | an old source row inside a suggestion |
+//! | `painty-added` | a row | a new source row inside a suggestion |
 //! | `painty-insertion` | an `<ins>` | text inserted by a suggestion — [`Role::Insertion`] |
 //! | `painty-deletion` | a `<del>` | text removed by a suggestion — [`Role::Deletion`] |
 //! | `painty-related` | a related root `<div>` | a related diagnostic nested inside its parent |
@@ -175,6 +177,7 @@ use crate::{
   escape::Escaped,
   link, related,
   source::{Walk, clip, draws_on, ends_on},
+  suggest,
 };
 
 /// Renders a diagnostic and its source as HTML.
@@ -547,15 +550,155 @@ impl Page<'_> {
     }
 
     for suggestion in diagnostic.suggestions() {
+      self.suggestion(suggestion, inputs)?;
+    }
+
+    Ok(())
+  }
+
+  /// Renders one suggestion: its message, and its blocks when its edits fit and produce rows.
+  fn suggestion(
+    &mut self,
+    suggestion: &crate::Suggestion<'_>,
+    inputs: &[Input<'_>],
+  ) -> fmt::Result {
+    let edits = suggestion.edits();
+    if !suggest::has_drawable_blocks(edits, inputs) {
       self.open("section", &["painty-suggestion"])?;
       self.open("p", &[class(Role::Help)])?;
       self.text(suggestion.message())?;
       self.close("p")?;
       self.close("section")?;
+      return self.markup("\n");
+    }
+
+    self.open("section", &["painty-suggestion"])?;
+    self.markup("\n")?;
+    self.open("p", &[class(Role::Help)])?;
+    self.text(suggestion.message())?;
+    self.close("p")?;
+    self.markup("\n")?;
+
+    let mut after = None;
+    while let Some((first_idx, source_idx)) = suggest::next_input(edits, after) {
+      after = Some(first_idx);
+      let input = inputs[source_idx];
+      let source = input.source();
+      if !suggest::input_has_rows(edits, source_idx, source) {
+        continue;
+      }
+
+      self.open("section", &["painty-block"])?;
+      self.markup("\n")?;
+      self.origin(
+        input.origin(),
+        source.position(edits[first_idx].span().start()),
+      )?;
+      self.open("pre", &["painty-excerpt"])?;
+
+      let mut first_row = true;
+      suggest::walk_input_rows(
+        edits,
+        source_idx,
+        source,
+        self.context_before,
+        self.context_after,
+        |event| match event {
+          suggest::RowEvent::Context(line) => {
+            self.separate(&mut first_row)?;
+            self.open("span", &["painty-row"])?;
+            self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+            self.number(line.number())?;
+            self.close("span")?;
+            self.open("span", &[class(Role::SourceText)])?;
+            self.text(line.text())?;
+            self.close("span")?;
+            self.close("span")
+          }
+          suggest::RowEvent::Gap => {
+            self.separate(&mut first_row)?;
+            self.elision()
+          }
+          suggest::RowEvent::Insert { number, row, .. }
+          | suggest::RowEvent::New { number, row, .. } => {
+            self.separate(&mut first_row)?;
+            self.suggestion_added_row(number, row)
+          }
+          suggest::RowEvent::Remove { hunk, line } | suggest::RowEvent::Old { hunk, line } => {
+            self.separate(&mut first_row)?;
+            self.suggestion_removed_row(hunk, line)
+          }
+        },
+      )?;
+
+      self.close("pre")?;
+      self.markup("\n")?;
+      self.close("section")?;
       self.markup("\n")?;
     }
 
-    Ok(())
+    self.close("section")?;
+    self.markup("\n")
+  }
+
+  /// Writes one added suggestion row with coalesced `<ins class="painty-insertion">` runs.
+  fn suggestion_added_row(&mut self, number: u64, row: suggest::NewRow<'_>) -> fmt::Result {
+    self.open("span", &["painty-row", "painty-added"])?;
+    self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+    self.number(number)?;
+    self.close("span")?;
+    self.open("span", &[class(Role::SourceText)])?;
+
+    let mut in_ins = false;
+    for segment in row.segments() {
+      if segment.text.is_empty() {
+        continue;
+      }
+      if segment.is_changed() {
+        if !in_ins {
+          self.open("ins", &[class(Role::Insertion)])?;
+          in_ins = true;
+        }
+        self.text(segment.text)?;
+      } else {
+        if in_ins {
+          self.close("ins")?;
+          in_ins = false;
+        }
+        self.text(segment.text)?;
+      }
+    }
+    if in_ins {
+      self.close("ins")?;
+    }
+
+    self.close("span")?;
+    self.close("span")
+  }
+
+  /// Writes one removed suggestion row with coalesced `<del class="painty-deletion">` runs.
+  fn suggestion_removed_row(&mut self, hunk: suggest::Hunk<'_>, line: Line<'_>) -> fmt::Result {
+    self.open("span", &["painty-row", "painty-removed"])?;
+    self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
+    self.number(line.number())?;
+    self.close("span")?;
+    self.open("span", &[class(Role::SourceText)])?;
+
+    for segment in hunk.old_segments(line) {
+      if segment.text.is_empty() {
+        continue;
+      }
+      if segment.removed {
+        self.open("del", &[class(Role::Deletion)])?;
+        self.text(segment.text)?;
+        self.close("del")?;
+      } else {
+        self.text(segment.text)?;
+      }
+    }
+
+    self.close("span")?;
+    self.close("span")
   }
 
   /// The severity, the code and the message.
