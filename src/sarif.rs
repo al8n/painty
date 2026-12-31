@@ -57,8 +57,9 @@ impl<'a> Rule<'a> {
 
 /// Writes diagnostics as SARIF 2.1.0 results or complete streaming SARIF 2.1.0 logs.
 ///
-/// A diagnostic whose `code` is empty omits `ruleId`, which SARIF 2.1.0 permits, though some
-/// log consumers require every result to carry a `ruleId`.
+/// Every emitted result carries a `ruleId`: when a diagnostic's `code` is empty, the tool name
+/// given to [`Sarif::new`] is used as `ruleId` (and matched against [`Sarif::with_rules`] for
+/// `ruleIndex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sarif<'a> {
   tool: &'a str,
@@ -188,28 +189,15 @@ impl<'a> Sarif<'a> {
     out: &mut W,
   ) -> fmt::Result {
     out.write_char('{')?;
-    let mut first_field = true;
-    let mut comma = |out: &mut W| -> fmt::Result {
-      if first_field {
-        first_field = false;
-        Ok(())
-      } else {
-        out.write_char(',')
-      }
-    };
-
     let code = diagnostic.code();
-    if !code.is_empty() {
-      comma(out)?;
-      out.write_str("\"ruleId\":")?;
-      json::write_str(out, code)?;
-      if let Some(index) = self.rules.iter().position(|rule| rule.id == code) {
-        write!(out, ",\"ruleIndex\":{index}")?;
-      }
+    let rule_id = if code.is_empty() { self.tool } else { code };
+    out.write_str("\"ruleId\":")?;
+    json::write_str(out, rule_id)?;
+    if let Some(index) = self.rules.iter().position(|rule| rule.id == rule_id) {
+      write!(out, ",\"ruleIndex\":{index}")?;
     }
 
-    comma(out)?;
-    out.write_str("\"level\":\"")?;
+    out.write_str(",\"level\":\"")?;
     out.write_str(level_word(diagnostic.severity()))?;
     out.write_char('"')?;
 
@@ -272,7 +260,7 @@ impl<'a> Sarif<'a> {
     let mut wrote_fix = false;
     for suggestion in diagnostic.suggestions() {
       let edits = suggestion.edits();
-      if !suggest::is_writable(edits, inputs) {
+      if !suggest::is_writable(edits, inputs) || edits_touch_bom(edits, inputs) {
         continue;
       }
       if !wrote_fix {
@@ -501,6 +489,20 @@ fn write_physical_location(
     write_sarif_region(source, span, out)?;
   }
   out.write_char('}')
+}
+
+/// Returns whether any edit starts inside the leading 3-byte UTF-8 BOM of its input.
+///
+/// SARIF columns do not count a leading BOM, so a replacement touching bytes `< 3` cannot be
+/// expressed accurately as a `region`; such suggestions are omitted from `fixes` and kept in the
+/// message.
+fn edits_touch_bom(edits: &[crate::Edit<'_>], inputs: &[Input<'_>]) -> bool {
+  edits.iter().any(|edit| {
+    usize::try_from(edit.source())
+      .ok()
+      .and_then(|idx| inputs.get(idx))
+      .is_some_and(|input| input.source().text().starts_with('\u{feff}') && edit.span().start() < 3)
+  })
 }
 
 /// Computes a 1-based SARIF `(line, column)` for `offset` in `source`.
