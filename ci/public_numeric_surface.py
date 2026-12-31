@@ -58,6 +58,7 @@ EXPECTED = {
     "Diagnostic::max_related_depth": ["usize"],
     "Edit::new": ["u32"],
     "Edit::source": ["u32"],
+    "Highlight::run": ["usize"],
     "LineCells::columns_for": ["u64"],
     "LineCells::default_tab_width": ["u64"],
     "LineCells::max_tab_width": ["u64"],

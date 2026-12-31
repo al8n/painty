@@ -3,7 +3,12 @@
 //! Private, and re-exported flat from the crate root. It arrived with the terminal renderer and
 //! lived in it until there was a second output; it is here now because it belongs to neither.
 
-use crate::Source;
+use core::{
+  fmt,
+  panic::{RefUnwindSafe, UnwindSafe},
+};
+
+use crate::{Highlight, Source};
 
 /// One of the caller's inputs: its text, and whatever the caller calls it.
 ///
@@ -23,20 +28,22 @@ use crate::Source;
 /// `painty::terminal::Input` still resolves, so nothing that named it has to move. Both module
 /// paths are unlinked here on purpose: each is behind a feature this file does not require, and a
 /// link into one is broken in every build that leaves it off.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Input<'a> {
   source: Source<'a>,
   origin: Option<&'a str>,
+  highlight: Option<&'a dyn Highlight>,
 }
 
 impl<'a> Input<'a> {
-  /// An input with no name.
+  /// An input with no name and no syntax highlighter.
   #[inline]
   #[must_use]
   pub const fn new(source: Source<'a>) -> Self {
     Self {
       source,
       origin: None,
+      highlight: None,
     }
   }
 
@@ -45,6 +52,14 @@ impl<'a> Input<'a> {
   #[must_use]
   pub const fn with_origin(mut self, origin: &'a str) -> Self {
     self.origin = Some(origin);
+    self
+  }
+
+  /// Attaches a pull-based syntax highlighter for source rows drawn from this input.
+  #[inline]
+  #[must_use]
+  pub const fn with_highlight(mut self, highlight: &'a dyn Highlight) -> Self {
+    self.highlight = Some(highlight);
     self
   }
 
@@ -59,4 +74,34 @@ impl<'a> Input<'a> {
   pub const fn origin(&self) -> Option<&'a str> {
     self.origin
   }
+
+  /// Returns the syntax highlighter attached to this input, if any.
+  #[inline]
+  pub const fn highlight(&self) -> Option<&'a dyn Highlight> {
+    self.highlight
+  }
 }
+
+struct HighlightPlaceholder;
+
+impl fmt::Debug for HighlightPlaceholder {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("..")
+  }
+}
+
+impl fmt::Debug for Input<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Input")
+      .field("source", &self.source)
+      .field("origin", &self.origin)
+      .field("highlight", &self.highlight.map(|_| HighlightPlaceholder))
+      .finish()
+  }
+}
+
+/// Every auto trait [`Input`] carries, pinned at compile time.
+const _: fn() = || {
+  fn carries<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+  carries::<Input<'_>>();
+};

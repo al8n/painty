@@ -20,8 +20,8 @@ use super::{
 #[cfg(test)]
 use crate::RegionLine;
 use crate::{
-  Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide, link,
-  related, source::Walk, suggest,
+  Diagnostic, Input, Label, Line, LineBreak, Palette, Role, Source, Span, Theme, elide,
+  highlight::RunCursor, link, related, source::Walk, suggest,
 };
 
 /// Lifetime-free description of one resolved [`Line`], reconstructed in O(1) against its
@@ -1557,16 +1557,50 @@ impl<P: Palette> Terminal<P> {
 
         style.line_field(&mut paint, gutter, number, Wall::Source)?;
         style.margin(&mut paint, Frame::new(gutter, block.depth, margin))?;
-        paint.styled_with(Role::SourceText, |shown| {
-          if row.left_elided {
-            fmt::Write::write_char(shown, '\u{2026}')?;
-          }
-          cells.write_expanded_range(shown, row.drawn_start, row.drawn_end, row.start_column)?;
-          if row.right_elided {
-            fmt::Write::write_char(shown, '\u{2026}')?;
-          }
-          Ok(())
-        })?;
+        if let Some(highlight) = input.highlight() {
+          let line_start = line.span().start();
+          let mut cursor = RunCursor::new(
+            Some(highlight),
+            line,
+            line_start + row.drawn_start,
+            line_start + row.drawn_end,
+          );
+          paint.styled_runs(|runs| {
+            if row.left_elided {
+              runs.write_in(Role::SourceText, |shown| {
+                fmt::Write::write_char(shown, '\u{2026}')
+              })?;
+            }
+            cells.write_expanded_range_with(
+              row.drawn_start,
+              row.drawn_end,
+              row.start_column,
+              |abs_start, cluster, unit_cells| {
+                let role = cursor
+                  .syntax_at(abs_start)
+                  .map_or(Role::SourceText, Role::Syntax);
+                runs.write_in(role, |shown| write_unit(shown, cluster, unit_cells))
+              },
+            )?;
+            if row.right_elided {
+              runs.write_in(Role::SourceText, |shown| {
+                fmt::Write::write_char(shown, '\u{2026}')
+              })?;
+            }
+            Ok(())
+          })?;
+        } else {
+          paint.styled_with(Role::SourceText, |shown| {
+            if row.left_elided {
+              fmt::Write::write_char(shown, '\u{2026}')?;
+            }
+            cells.write_expanded_range(shown, row.drawn_start, row.drawn_end, row.start_column)?;
+            if row.right_elided {
+              fmt::Write::write_char(shown, '\u{2026}')?;
+            }
+            Ok(())
+          })?;
+        }
         paint.newline()?;
 
         fill(margin, running, |connector| {

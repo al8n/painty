@@ -1315,3 +1315,17 @@ fn a_display_that_ignores_its_error_is_still_refused() {
     out.len()
   );
 }
+
+#[test]
+fn every_role_has_a_distinct_class() {
+  for (i, &role) in ROLES.iter().enumerate() {
+    let name = class(role);
+    for &other in &ROLES[i + 1..] {
+      assert_ne!(
+        name,
+        class(other),
+        "{role:?} and {other:?} collided on CSS class `{name}`"
+      );
+    }
+  }
+}
