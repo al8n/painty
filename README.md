@@ -114,7 +114,6 @@ suggestion row uses the same horizontal window as its original source line, so a
 or past the right edge of a narrow window can be cut.
 
 ```rust
-# #[cfg(feature = "terminal")] {
 use painty::{
   Diagnostic, Edit, Input, Location, Note, Severity, Source, Span, Suggestion,
   terminal::{Scratch, Terminal},
@@ -152,7 +151,6 @@ assert!(out.contains("width2"));
 let mut boxed = String::new();
 Terminal::plain().like_miette().render(&diagnostic, &inputs, &mut boxed).unwrap();
 assert!(boxed.contains("┗━━ redefined here"));
-# }
 ```
 
 `like_rustc()`, `like_miette()`, `like_ariadne()` and `like_codespan()` pick the style. A style
@@ -167,7 +165,6 @@ much colour as the output can carry. `ColorChoice` resolves the usual `NO_COLOR`
 it.
 
 ```rust
-# #[cfg(all(feature = "terminal", feature = "std"))] {
 use painty::terminal::{CapturedEnvironment, ColorCapability, ColorChoice, Environment, Terminal};
 
 let captured = CapturedEnvironment::from_process();
@@ -176,7 +173,6 @@ let terminal = Terminal::plain().with_capability(ColorChoice::Auto.resolve(&envi
 
 // A caller's `--color=never` is not overruled by the environment.
 assert_eq!(ColorChoice::Never.resolve(&environment), ColorCapability::None);
-# }
 ```
 
 ### Highlight source rows
@@ -186,7 +182,6 @@ it to an `Input` with `Input::with_highlight`, and both terminal and HTML/SVG re
 only for the drawn byte window while keeping diagnostic marks above syntax colours.
 
 ```rust
-# #[cfg(feature = "terminal")] {
 use painty::{
   Diagnostic, Highlight, Input, Line, Location, Severity, Source, Span, Syntax, SyntaxRun,
   terminal::{ColorCapability, Terminal},
@@ -217,7 +212,6 @@ Terminal::plain()
   .render(&diagnostic, &inputs, &mut out)
   .unwrap();
 assert!(out.contains("Widget"));
-# }
 ```
 
 ### Render it as HTML
@@ -227,7 +221,6 @@ classes instead of cells. The markup carries `painty-` classes and no styling, s
 embeds it decides what it looks like.
 
 ```rust
-# #[cfg(feature = "html")] {
 use painty::{Diagnostic, Input, Location, Note, Severity, Source, Span, html::Html};
 
 let text = "type Widget {\n  width: Int\n  width: Int\n}\n";
@@ -250,7 +243,6 @@ Html::new()
 assert!(out.contains(r#"<span class="painty-code">mylang::schema::duplicate-field</span>"#));
 assert!(out.contains(r#"<span class="painty-covered painty-primary">width</span>"#));
 assert!(out.contains(r#"<p class="painty-help">rename one of the two definitions</p>"#));
-# }
 ```
 
 The caller's text is escaped, so none of it reaches the page as markup. With the `svg` feature,
@@ -263,7 +255,6 @@ With `github`, `lsp`, or `sarif` enabled, the same `Diagnostic` and `Input` slic
 into any `core::fmt::Write` (or `std::io::Write` with `std`) without pulling in extra crates:
 
 ```rust
-# #[cfg(all(feature = "github", feature = "lsp", feature = "sarif"))] {
 use painty::{
   Diagnostic, Input, Location, Severity, Source, Span,
   github::Github,
@@ -294,7 +285,6 @@ let mut log = sarif_writer.begin(&mut sarif).unwrap();
 log.result(&diagnostic, &inputs).unwrap();
 log.finish().unwrap();
 assert!(sarif.contains(r#""version":"2.1.0""#));
-# }
 ```
 
 ## Rendering tokora diagnostics
@@ -305,7 +295,6 @@ through the same renderers. `painty` allocates nothing, so the labels, result pa
 in buffers you supply, usually arrays on the stack.
 
 ```rust
-# #[cfg(all(feature = "tokora", feature = "terminal"))] {
 use painty::{Input, Label, Location, Note, PathSegment, Source, terminal::Terminal, tokora::adapt};
 use tokora::diagnostic::Diagnose;
 
@@ -321,7 +310,6 @@ fn report(error: &dyn Diagnose, text: &str) -> (String, bool) {
     .expect("a `String` never fails to be written to");
   (out, adapted.is_complete())
 }
-# }
 ```
 
 A diagnostic carries nought to five labels in practice, so a small array is the expected shape.
