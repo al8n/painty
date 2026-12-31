@@ -394,6 +394,51 @@ fn empty_message_with_empty_primary_label_falls_back_to_dash() {
   let val: Value =
     serde_json::from_str(&write_result(&Sarif::new("tool"), &diag, &inputs)).unwrap();
   assert_eq!(val["message"]["text"], "-");
+  assert_eq!(val["ruleId"], "tool");
+  assert!(val.get("ruleIndex").is_none());
+
+  // When a rule carries the tool's name, an empty-code diagnostic resolves `ruleIndex` too.
+  let tool_rules = [Rule::new("E001"), Rule::new("tool")];
+  let val_idx: Value = serde_json::from_str(&write_result(
+    &Sarif::new("tool").with_rules(&tool_rules),
+    &diag,
+    &inputs,
+  ))
+  .unwrap();
+  assert_eq!(val_idx["ruleId"], "tool");
+  assert_eq!(val_idx["ruleIndex"], 1);
+}
+
+#[test]
+fn edit_touching_leading_bom_is_omitted_from_fixes() {
+  let text = "\u{feff}abc\n";
+  let inputs = [Input::new(Source::new(text)).with_origin("bom.rs")];
+  let bom_edits = [Edit::new(0, Span::new(0, 3), "")];
+  let after_bom_edits = [Edit::new(0, Span::new(3, 6), "xyz")];
+  let suggestions = [
+    Suggestion::new("strip bom", &bom_edits),
+    Suggestion::new("replace abc", &after_bom_edits),
+  ];
+  let msg = "check";
+  let diag = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(3, 6)),
+  )
+  .with_suggestions(&suggestions);
+
+  let val: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &diag, &inputs)).unwrap();
+  let fixes = val["fixes"].as_array().unwrap();
+  assert_eq!(fixes.len(), 1);
+  assert_eq!(fixes[0]["description"]["text"], "replace abc");
+  assert!(
+    val["message"]["text"]
+      .as_str()
+      .unwrap()
+      .contains("help: strip bom")
+  );
 }
 
 #[test]
