@@ -1743,15 +1743,18 @@ fn the_byte_budget_bounds_what_is_examined_and_not_only_what_is_drawn() {
   // fired once, having read every byte to get there.
   //
   // A RATIO, and for the reason `the_geometry_costs_the_window_and_not_the_line` uses one — machine
-  // speed cancels, so this cannot flake on a loaded runner or pass on a fast one, and it states the
-  // property rather than a number. Eight times the input for the same budget: a walk that follows
-  // the cluster shows up as very nearly eight, one that stops at the budget as very nearly one.
-  // With the check restored in place of the slice it measures 8.12x here, which is the 8.21x the
-  // audit reported; sliced, it is 1.00x.
-  fn one_cluster(megabytes: usize) -> core::time::Duration {
+  // speed cancels, and it states the property rather than a number. Eight times the input for the
+  // same budget: a walk that follows the cluster shows up as very nearly eight, one that stops at
+  // the budget as very nearly one. A single pair of measurements can still suffer a one-off
+  // scheduler stall (observed at 3.46x and 3.74x against a bound of 3.0 even when run alone), so
+  // small and large are interleaved across five runs and the fastest measurement of each is taken.
+  fn build_cluster(megabytes: usize) -> String {
     // One base and as many combining marks as fit, which UAX#29 calls a single cluster.
-    let text = format!("a{}", "\u{301}".repeat(megabytes * 500_000));
-    let cells = measured(&text, 4);
+    format!("a{}", "\u{301}".repeat(megabytes * 500_000))
+  }
+
+  fn measure(text: &str) -> core::time::Duration {
+    let cells = measured(text, 4);
     assert_eq!(cells.width(), 1, "the premise: one cluster, one cell");
     let budget = super::width::Budget {
       cells: 4_096,
@@ -1767,8 +1770,14 @@ fn the_byte_budget_bounds_what_is_examined_and_not_only_what_is_drawn() {
     started.elapsed()
   }
 
-  let small = one_cluster(2);
-  let large = one_cluster(16);
+  let small_text = build_cluster(2);
+  let large_text = build_cluster(16);
+  let mut small = core::time::Duration::MAX;
+  let mut large = core::time::Duration::MAX;
+  for _ in 0..5 {
+    small = small.min(measure(&small_text));
+    large = large.min(measure(&large_text));
+  }
   assert!(
     small > core::time::Duration::from_micros(50),
     "the smaller measurement is {small:?}, too close to the timer to divide by"
