@@ -403,14 +403,14 @@ impl Presentation for Ariadne {
     context: FooterContext,
   ) -> fmt::Result {
     match context {
-      FooterContext::AfterBlock => {
+      FooterContext::Block => {
         self.rule(paint, gutter)?;
         self.annotation_field(paint, gutter)?;
       }
-      FooterContext::AfterNoteInFrame => {
+      FooterContext::NoteInFrame => {
         self.annotation_field(paint, gutter)?;
       }
-      FooterContext::AfterHeader => paint.frame("  ")?,
+      FooterContext::Header => paint.frame("  ")?,
     }
     let role = row.kind.role();
     paint.styled(role, row.kind.title())?;

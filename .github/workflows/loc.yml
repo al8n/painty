@@ -56,10 +56,9 @@ jobs:
       - name: Count total lines of code
         run: tokeit --lang rust
 
-      # The gist is shared across this family of repositories and keyed by FILE NAME — `smear`,
-      # `tokora` and now `painty` are three files in one gist, each holding that repository's
-      # count. The template shipped this step writing a file called `template-rs`, which would
-      # have added a fourth, meaningless entry to a gist two other repositories depend on.
+      # The gist is keyed by FILE NAME, with `painty` holding this crate's count. Writing under
+      # an unrenamed key such as `template-rs` would leave the badge stale and add an unused
+      # entry to the gist.
       #
       # Conditional on the credential, and loud about its absence on the next step: the count
       # above is the part that can fail on the code, and it runs unconditionally.

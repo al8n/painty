@@ -939,15 +939,15 @@ fn reconstruct_from_rustc(old_text: &str, rendered: &str, context: u64) -> Vec<S
       parsed.push(Parsed::Marker(after_bar.to_owned()));
       continue;
     }
-    if let Some((num_part, rest)) = trimmed_start.split_once(' ') {
-      if let Ok(num) = num_part.parse::<usize>() {
-        if let Some(content) = rest.strip_prefix("| ") {
-          parsed.push(Parsed::Source(num, content.to_owned()));
-        } else if rest.strip_prefix("- ").is_some() {
-          parsed.push(Parsed::Removed(num));
-        } else if let Some(content) = rest.strip_prefix("+ ") {
-          parsed.push(Parsed::Added(num, content.to_owned()));
-        }
+    if let Some((num_part, rest)) = trimmed_start.split_once(' ')
+      && let Ok(num) = num_part.parse::<usize>()
+    {
+      if let Some(content) = rest.strip_prefix("| ") {
+        parsed.push(Parsed::Source(num, content.to_owned()));
+      } else if rest.strip_prefix("- ").is_some() {
+        parsed.push(Parsed::Removed(num));
+      } else if let Some(content) = rest.strip_prefix("+ ") {
+        parsed.push(Parsed::Added(num, content.to_owned()));
       }
     }
   }
@@ -1463,7 +1463,8 @@ fn the_two_renderers_draw_the_same_rows_of_a_suggestion() {
   let long = long_text();
   let lib = "pub fn bars() {}\n";
 
-  let cases: Vec<(&str, Vec<Input<'_>>, Vec<Edit<'_>>, (u64, u64))> = vec![
+  type LayoutCase<'a> = (&'static str, Vec<Input<'a>>, Vec<Edit<'a>>, (u64, u64));
+  let cases: Vec<LayoutCase<'_>> = vec![
     (
       "form A",
       vec![Input::new(Source::new(MAIN)).with_origin("main.rs")],
@@ -1619,7 +1620,8 @@ fn tab_width_is_clamped_consistently_across_labels_and_suggestions() {
     ("form_c", plain_diag(&form_c_suggestions)),
   ];
 
-  let style_builders: [(&str, fn() -> Terminal<painty::Theme>); 4] = [
+  type StyleBuilder = (&'static str, fn() -> Terminal<painty::Theme>);
+  let style_builders: [StyleBuilder; 4] = [
     ("rustc", || Terminal::plain().like_rustc()),
     ("miette", || Terminal::plain().like_miette()),
     ("ariadne", || Terminal::plain().like_ariadne()),
