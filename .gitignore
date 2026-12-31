@@ -15,7 +15,7 @@
 # index without a word. Verified with `git check-ignore -v`: bare `docs/` and `**docs/` both match
 # at ANY depth, because git only anchors a pattern that has a leading or a middle slash and a
 # trailing slash alone does not anchor anything. `/docs/` is the spelling that means "the top-level
-# tree, and only that one". Aligned with smear's `.gitignore`, which carries the same finding.
+# tree, and only that one".
 /docs/
 
 # Python bytecode from the CI helpers, which are run rather than imported.

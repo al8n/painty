@@ -6,11 +6,10 @@ name: CI
 # NOT in this file, and each has its own workflow:
 #
 #   * `.github/workflows/macos.yml` — the macOS legs. They are fast once they start and slow
-#     only because they queue: macOS runner concurrency is an account-wide constraint shared
-#     with every other repository, and in the sibling `smear` repository it produced waits of
-#     six to nine hours for jobs that then ran in seconds. A run's conclusion is a property of
-#     the WHOLE run, so a single queued macOS cell makes every other verdict in the run
-#     unreadable — smear merged two pull requests with no CI verdict at all because of it.
+#     only because they queue: macOS runner concurrency is an account-wide limit, and waits
+#     can run for hours on jobs that take seconds once admitted. A run's conclusion is a
+#     property of the WHOLE run, so a single queued macOS cell makes every other verdict in
+#     the run unreadable.
 #
 # The contract is therefore: this workflow's conclusion is the one a merge waits for, and it is
 # answerable in tens of minutes. Adding a `runs-on: macos-*` cell here gives that up.
@@ -85,9 +84,8 @@ concurrency:
 # GitHub picks the shell from the HOST when a step does not say: `bash -e {0}` on ubuntu and
 # macOS, but `pwsh` on Windows. So a `run:` block is written once and parsed by two different
 # languages, and the ubuntu cell of a matrix cannot tell you that the windows cell will not even
-# lex. That is a build failure, not a Rust failure, and it has happened in this family: a
-# backslash line continuation — bash syntax, which PowerShell does not have — killed both windows
-# cells of two jobs before cargo started.
+# lex. That is a build failure, not a Rust failure: a backslash line continuation — bash syntax,
+# which PowerShell does not have — fails a Windows step before cargo starts.
 #
 # The file-wide default rather than `shell: bash` on the steps that need it: the per-step form
 # fixes today's and leaves the trap armed for the next multi-line `run:` added to any
@@ -687,9 +685,8 @@ jobs:
       # README — an empty file, or a stub left by a checkout that did not materialise it. A
       # sentinel from the README's own prose is the cheapest check that the bytes arrived.
       #
-      # The sibling `pql` repository is why this is here rather than assumed: its `lib.rs` carries
-      # exactly this include over an unmodified template README, so the crate's front page is
-      # boilerplate and every gate is green.
+      # Without this check, `#![doc = include_str!("../README.md")]` over an unmodified template
+      # README renders boilerplate as the crate's front page while every other gate stays green.
       - name: The rendered front page is the README and not a template
         run: |
           set -euo pipefail

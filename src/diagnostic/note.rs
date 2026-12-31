@@ -48,6 +48,10 @@ impl<'a> Note<'a> {
   }
 
   /// Creates an informational note (`NoteKind::Note`).
+  #[expect(
+    clippy::self_named_constructors,
+    reason = "`Note::note` pairs with `Note::help` to mirror the `NoteKind` variants"
+  )]
   #[inline]
   #[must_use]
   pub const fn note(text: &'a str) -> Self {
