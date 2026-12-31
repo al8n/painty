@@ -234,7 +234,9 @@ impl<'a> Lsp<'a> {
         related::Event::Enter(current, _) => {
           for suggestion in current.suggestions() {
             let edits = suggestion.edits();
-            if !suggest::is_writable(edits, inputs) {
+            if !suggest::is_writable(edits, inputs)
+              || !edits_within_uinteger(edits, inputs, self.encoding)
+            {
               continue;
             }
             if !first_action {
@@ -335,8 +337,8 @@ fn input_with_origin<'a>(
   Some((input, origin))
 }
 
-/// Computes a clamped 0-based LSP `(line, character)` at byte `offset` in `source`.
-fn lsp_position(source: Source<'_>, offset: usize, encoding: PositionEncoding) -> (u64, u64) {
+/// Computes the unclamped 0-based LSP `(line, character)` at byte `offset` in `source`.
+fn lsp_position_raw(source: Source<'_>, offset: usize, encoding: PositionEncoding) -> (u64, u64) {
   let at = source.position(offset);
   let line = source.line_at(offset);
   let byte_in_line = at.offset() - line.span().start();
@@ -348,7 +350,43 @@ fn lsp_position(source: Source<'_>, offset: usize, encoding: PositionEncoding) -
     PositionEncoding::Utf32 => at.column() - 1,
   };
 
-  clamp_position(at.line() - 1, character)
+  (at.line() - 1, character)
+}
+
+/// Computes a clamped 0-based LSP `(line, character)` at byte `offset` in `source`.
+fn lsp_position(source: Source<'_>, offset: usize, encoding: PositionEncoding) -> (u64, u64) {
+  let (line, character) = lsp_position_raw(source, offset, encoding);
+  clamp_position(line, character)
+}
+
+/// Returns whether a 0-based `(line, character)` pair fits inside LSP's `uinteger` without
+/// clamping.
+#[inline]
+const fn position_fits_uinteger(line: u64, character: u64) -> bool {
+  line <= MAX_UINTEGER && character <= MAX_UINTEGER
+}
+
+/// Returns whether every edit endpoint in `edits` fits inside LSP's `uinteger` without clamping.
+///
+/// Display ranges in `Diagnostic` may safely clamp past `2^31 - 1`, whereas a clamped `TextEdit`
+/// range would silently alter which bytes the client replaces.
+fn edits_within_uinteger(
+  edits: &[crate::Edit<'_>],
+  inputs: &[Input<'_>],
+  encoding: PositionEncoding,
+) -> bool {
+  edits.iter().all(|edit| {
+    let Ok(idx) = usize::try_from(edit.source()) else {
+      return false;
+    };
+    let Some(input) = inputs.get(idx) else {
+      return false;
+    };
+    let span = edit.span();
+    let (sl, sc) = lsp_position_raw(input.source(), span.start(), encoding);
+    let (el, ec) = lsp_position_raw(input.source(), span.end(), encoding);
+    position_fits_uinteger(sl, sc) && position_fits_uinteger(el, ec)
+  })
 }
 
 /// Clamps an LSP `(line, character)` pair to `0..=MAX_UINTEGER`.
@@ -495,7 +533,7 @@ impl<W: fmt::Write + ?Sized> fmt::Write for JsonMessageWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
-  use super::{MAX_UINTEGER, clamp_position};
+  use super::{MAX_UINTEGER, clamp_position, position_fits_uinteger};
 
   #[test]
   fn positions_above_lsp_uinteger_clamp_to_max() {
@@ -507,5 +545,14 @@ mod tests {
       clamp_position(MAX_UINTEGER + 1, u64::MAX),
       (2_147_483_647, 2_147_483_647)
     );
+  }
+
+  #[test]
+  fn edit_position_predicate_rejects_coordinates_past_lsp_uinteger() {
+    assert!(position_fits_uinteger(0, 0));
+    assert!(position_fits_uinteger(MAX_UINTEGER, MAX_UINTEGER));
+    assert!(!position_fits_uinteger(MAX_UINTEGER + 1, 0));
+    assert!(!position_fits_uinteger(0, MAX_UINTEGER + 1));
+    assert!(!position_fits_uinteger(u64::MAX, u64::MAX));
   }
 }

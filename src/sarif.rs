@@ -31,6 +31,8 @@ impl<'a> Rule<'a> {
   }
 
   /// Attaches a documentation URI (`helpUri`) to this rule descriptor.
+  ///
+  /// SARIF expects an absolute URI reference; `painty` writes the string as given.
   #[inline]
   #[must_use]
   pub const fn with_help_uri(mut self, help_uri: &'a str) -> Self {
@@ -54,6 +56,9 @@ impl<'a> Rule<'a> {
 }
 
 /// Writes diagnostics as SARIF 2.1.0 results or complete streaming SARIF 2.1.0 logs.
+///
+/// A diagnostic whose `code` is empty omits `ruleId`, which SARIF 2.1.0 permits, though some
+/// log consumers require every result to carry a `ruleId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sarif<'a> {
   tool: &'a str,
@@ -82,6 +87,9 @@ impl<'a> Sarif<'a> {
   }
 
   /// Sets `tool.driver.rules`, enabling `ruleIndex` resolution on matching result `ruleId`s.
+  ///
+  /// Each rule identifier should appear once; `painty` writes the slice as given and matches the
+  /// first entry with a given `id`.
   #[inline]
   #[must_use]
   pub const fn with_rules(mut self, rules: &'a [Rule<'a>]) -> Self {
@@ -122,6 +130,7 @@ impl<'a> Sarif<'a> {
       sarif: self,
       out,
       has_results: false,
+      failed: false,
     })
   }
 
@@ -138,6 +147,7 @@ impl<'a> Sarif<'a> {
       sarif: self,
       out,
       has_results: false,
+      failed: false,
     })
   }
 
@@ -213,8 +223,8 @@ impl<'a> Sarif<'a> {
       out.write_str("}]")?;
     }
 
-    let mut related_id = 0usize;
-    let open_related = |out: &mut W, id: usize| -> fmt::Result {
+    let mut related_id = 0u64;
+    let open_related = |out: &mut W, id: u64| -> fmt::Result {
       if id == 0 {
         out.write_str(",\"relatedLocations\":[")
       } else {
@@ -342,28 +352,47 @@ impl<'a> Sarif<'a> {
 }
 
 /// A SARIF 2.1.0 log that is being streamed: the head has been written and results follow.
+///
+/// Once any write fails, the log records the failure; subsequent calls to [`Log::result`],
+/// [`Log::finish`], and their `_io` counterparts return an error without writing further bytes.
 #[derive(Debug)]
 pub struct Log<'s, W> {
   sarif: &'s Sarif<'s>,
   out: W,
   has_results: bool,
+  failed: bool,
 }
 
 impl<W: fmt::Write> Log<'_, W> {
   /// Writes the next `result` object, prepending a comma when it is not the first.
   pub fn result(&mut self, diagnostic: &Diagnostic<'_>, inputs: &[Input<'_>]) -> fmt::Result {
-    if self.has_results {
-      self.out.write_char(',')?;
+    if self.failed {
+      return Err(fmt::Error);
     }
-    self.has_results = true;
-    self
-      .sarif
-      .write_result_dyn(diagnostic, inputs, &mut self.out)
+    let write_res = (|| {
+      if self.has_results {
+        self.out.write_char(',')?;
+      }
+      self.has_results = true;
+      self
+        .sarif
+        .write_result_dyn(diagnostic, inputs, &mut self.out)
+    })();
+    if write_res.is_err() {
+      self.failed = true;
+    }
+    write_res
   }
 
   /// Writes the SARIF log tail (`]}]}`) and returns the underlying writer.
   pub fn finish(mut self) -> Result<W, fmt::Error> {
-    self.out.write_str("]}]}")?;
+    if self.failed {
+      return Err(fmt::Error);
+    }
+    if self.out.write_str("]}]}").is_err() {
+      self.failed = true;
+      return Err(fmt::Error);
+    }
     Ok(self.out)
   }
 }
@@ -377,6 +406,12 @@ impl<W: std::io::Write> Log<'_, W> {
     diagnostic: &Diagnostic<'_>,
     inputs: &[Input<'_>],
   ) -> std::io::Result<()> {
+    if self.failed {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "SARIF log writer previously failed",
+      ));
+    }
     let mut writer = crate::io::IoWriter::new(&mut self.out);
     let write_res = (|| {
       if self.has_results {
@@ -386,15 +421,28 @@ impl<W: std::io::Write> Log<'_, W> {
       self.sarif.write_result_dyn(diagnostic, inputs, &mut writer)
     })()
     .map_err(|_| std::io::ErrorKind::Other);
-    writer.finish(write_res)
+    let final_res = writer.finish(write_res);
+    if final_res.is_err() {
+      self.failed = true;
+    }
+    final_res
   }
 
   /// Writes the SARIF log tail (`]}]}`) into the underlying [`std::io::Write`] and returns it.
   #[cfg_attr(docsrs, doc(cfg(all(feature = "sarif", feature = "std"))))]
   pub fn finish_io(mut self) -> std::io::Result<W> {
+    if self.failed {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "SARIF log writer previously failed",
+      ));
+    }
     let mut writer = crate::io::IoWriter::new(&mut self.out);
     let result = fmt::Write::write_str(&mut writer, "]}]}").map_err(|_| std::io::ErrorKind::Other);
-    writer.finish(result)?;
+    if let Err(err) = writer.finish(result) {
+      self.failed = true;
+      return Err(err);
+    }
     Ok(self.out)
   }
 }
@@ -418,7 +466,7 @@ fn input_with_origin<'a>(
 }
 
 fn write_related_label(
-  id: usize,
+  id: u64,
   label: &crate::Label<'_>,
   inputs: &[Input<'_>],
   out: &mut (impl fmt::Write + ?Sized),
@@ -459,8 +507,11 @@ fn write_physical_location(
 ///
 /// For a text ending in a line break, SARIF places the end-of-file position on the last line one
 /// column past its line break (for example, `"abcd\r\nefg\r\nhijk\r\nlmn\r\n"` ends at `4:6`).
+/// Per SARIF 2.1.0 §3.30.2, a leading UTF-8 BOM (`U+FEFF`) does not count toward column positions
+/// on line 1, so line-1 columns are reduced by 1 with a minimum of 1.
 fn sarif_position(source: Source<'_>, offset: usize) -> (u64, u64) {
-  if offset == source.len() && offset > 0 {
+  let has_bom = source.text().starts_with('\u{feff}');
+  let (line_no, mut col) = if offset == source.len() && offset > 0 {
     let line = source.line_at(offset);
     if line.number() > 1
       && line.span().is_empty()
@@ -469,11 +520,19 @@ fn sarif_position(source: Source<'_>, offset: usize) -> (u64, u64) {
       let break_chars = prev
         .line_break()
         .map_or(0u64, |lb| u64::try_from(lb.byte_len()).unwrap_or(0));
-      return (prev.number(), prev.char_count() + 1 + break_chars);
+      (prev.number(), prev.char_count() + 1 + break_chars)
+    } else {
+      let at = source.position(offset);
+      (at.line(), at.column())
     }
+  } else {
+    let at = source.position(offset);
+    (at.line(), at.column())
+  };
+  if has_bom && line_no == 1 && col > 1 {
+    col -= 1;
   }
-  let at = source.position(offset);
-  (at.line(), at.column())
+  (line_no, col)
 }
 
 fn write_sarif_region(
@@ -551,7 +610,6 @@ impl<'a, W: fmt::Write + ?Sized> SarifMessageWriter<'a, W> {
     if self.wrote_any {
       self.out.write_str("\\n")?;
     }
-    self.wrote_any = true;
     Ok(())
   }
 
