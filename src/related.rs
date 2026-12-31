@@ -14,7 +14,16 @@ pub(crate) enum Event<'a> {
   Enter(&'a Diagnostic<'a>, usize),
   /// Related diagnostics were omitted by the depth or count ceiling; `usize` is the depth where
   /// the first omitted diagnostic would have begun (`parent_depth + 1`).
-  Omitted(usize),
+  Omitted(
+    #[cfg_attr(
+      not(feature = "terminal"),
+      expect(
+        dead_code,
+        reason = "only the terminal renderer indents omitted markers by depth"
+      )
+    )]
+    usize,
+  ),
   /// Leaving a drawn diagnostic after its children and any omitted marker under it.
   Leave,
 }

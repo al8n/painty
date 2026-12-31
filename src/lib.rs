@@ -24,6 +24,8 @@ mod elide;
 #[cfg(any(feature = "html", feature = "svg"))]
 mod escape;
 #[cfg(any(feature = "terminal", feature = "html"))]
+mod highlight;
+#[cfg(any(feature = "terminal", feature = "html"))]
 mod input;
 #[cfg(all(feature = "std", any(feature = "terminal", feature = "html")))]
 mod io;
@@ -52,6 +54,9 @@ pub use diagnostic::{
 };
 #[cfg(any(feature = "terminal", feature = "html"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
+pub use highlight::{Highlight, SyntaxRun};
+#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
 pub use input::Input;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
@@ -60,4 +65,4 @@ pub use source::{
   Line, LineBreak, LineIndex, LineIndexError, Lines, Position, Region, RegionLine, RegionLines,
   Source,
 };
-pub use style::{Ansi16, Color, Palette, Role, Style, Theme};
+pub use style::{Ansi16, Color, Palette, Role, Style, Syntax, Theme};

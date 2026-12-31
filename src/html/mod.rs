@@ -101,6 +101,7 @@
 //! | `painty-omitted` | a `<p>` | marker when related diagnostics hit a depth or count ceiling |
 //! | `painty-unnecessary` | a root `<div>` | diagnostic tagged as unnecessary or unused |
 //! | `painty-deprecated` | a root `<div>` | diagnostic tagged as deprecated or obsolete |
+//! | `painty-syntax-keyword`, `painty-syntax-type`, `painty-syntax-function`, `painty-syntax-variable`, `painty-syntax-property`, `painty-syntax-constant`, `painty-syntax-attribute`, `painty-syntax-string`, `painty-syntax-number`, `painty-syntax-comment`, `painty-syntax-operator`, `painty-syntax-punctuation` | a `<span>` | syntax-highlighted source run — [`Role::Syntax`] |
 //!
 //! Three of them repay a sentence. `painty-gutter` and `painty-number` sit on the **same** element,
 //! because HTML has no bars for a gutter to be made of and the line-number cell is the whole of the
@@ -173,8 +174,10 @@ mod tests;
 use core::fmt;
 
 use crate::{
-  Diagnostic, Input, Line, NoteKind, Position, Role, Severity, Source, Span, elide,
+  Diagnostic, Highlight, Input, Line, NoteKind, Position, Role, Severity, Source, Span, Syntax,
+  elide,
   escape::Escaped,
+  highlight::RunCursor,
   link, related,
   source::{Walk, clip, draws_on, ends_on},
   suggest,
@@ -409,6 +412,18 @@ const fn class(role: Role) -> &'static str {
     Role::Insertion => "painty-insertion",
     Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
+    Role::Syntax(Syntax::Keyword) => "painty-syntax-keyword",
+    Role::Syntax(Syntax::Type) => "painty-syntax-type",
+    Role::Syntax(Syntax::Function) => "painty-syntax-function",
+    Role::Syntax(Syntax::Variable) => "painty-syntax-variable",
+    Role::Syntax(Syntax::Property) => "painty-syntax-property",
+    Role::Syntax(Syntax::Constant) => "painty-syntax-constant",
+    Role::Syntax(Syntax::Attribute) => "painty-syntax-attribute",
+    Role::Syntax(Syntax::String) => "painty-syntax-string",
+    Role::Syntax(Syntax::Number) => "painty-syntax-number",
+    Role::Syntax(Syntax::Comment) => "painty-syntax-comment",
+    Role::Syntax(Syntax::Operator) => "painty-syntax-operator",
+    Role::Syntax(Syntax::Punctuation) => "painty-syntax-punctuation",
   }
 }
 
@@ -784,6 +799,7 @@ impl Page<'_> {
     all: impl Iterator<Item = Drawable<'a>> + Clone,
   ) -> fmt::Result {
     let source = input.source();
+    let highlight = input.highlight();
     let marks = in_input(all, earliest.input, source);
 
     self.open("section", &["painty-block"])?;
@@ -862,7 +878,7 @@ impl Page<'_> {
               };
               line = after;
               self.separate(&mut first)?;
-              self.row(line, marks.clone())?;
+              self.row(line, marks.clone(), highlight)?;
             }
           }
           elide::Between::Gap {
@@ -876,7 +892,7 @@ impl Page<'_> {
               };
               line = after;
               self.separate(&mut first)?;
-              self.row(line, marks.clone())?;
+              self.row(line, marks.clone(), highlight)?;
             }
 
             let mut lead = anchor;
@@ -893,7 +909,7 @@ impl Page<'_> {
             }
             while lead.number() < anchor.number() {
               self.separate(&mut first)?;
-              self.row(lead, marks.clone())?;
+              self.row(lead, marks.clone(), highlight)?;
               let Some(after) = source.line_after(lead) else {
                 break;
               };
@@ -912,7 +928,7 @@ impl Page<'_> {
         }
         while lead.number() < anchor.number() {
           self.separate(&mut first)?;
-          self.row(lead, marks.clone())?;
+          self.row(lead, marks.clone(), highlight)?;
           let Some(after) = source.line_after(lead) else {
             break;
           };
@@ -920,7 +936,7 @@ impl Page<'_> {
         }
       }
       self.separate(&mut first)?;
-      self.row(anchor, marks.clone())?;
+      self.row(anchor, marks.clone(), highlight)?;
       above = Some(anchor);
     }
 
@@ -935,7 +951,7 @@ impl Page<'_> {
         };
         line = after;
         self.separate(&mut first)?;
-        self.row(line, marks.clone())?;
+        self.row(line, marks.clone(), highlight)?;
       }
     }
 
@@ -985,13 +1001,14 @@ impl Page<'_> {
     &mut self,
     line: Line<'a>,
     marks: impl Iterator<Item = (Drawable<'a>, Span)> + Clone,
+    highlight: Option<&'a dyn Highlight>,
   ) -> fmt::Result {
     self.open("span", &["painty-row"])?;
     self.open("span", &[class(Role::Gutter), class(Role::LineNumber)])?;
     self.number(line.number())?;
     self.close("span")?;
     self.open("span", &[class(Role::SourceText)])?;
-    self.runs(line, marks.clone())?;
+    self.runs(line, marks.clone(), highlight)?;
     self.close("span")?;
     self.close("span")?;
 
@@ -1018,10 +1035,10 @@ impl Page<'_> {
     &mut self,
     line: Line<'a>,
     marks: impl Iterator<Item = (Drawable<'a>, Span)> + Clone,
+    highlight: Option<&'a dyn Highlight>,
   ) -> fmt::Result {
     let content = line.span();
-    let text = line.text();
-    let base = content.start();
+    let mut cursor = RunCursor::new(highlight, line, content.start(), content.end());
     // Only the marks this line shows, each clipped to it — layer 2's own two rules, so a span that
     // is somewhere else cannot contribute a degenerate range here.
     let here = marks
@@ -1056,16 +1073,51 @@ impl Page<'_> {
       let covering = roles(here.clone().filter(|(_, covered)| {
         !covered.is_empty() && covered.start() <= at && covered.end() >= next
       }));
-      let run = &text[at - base..next - base];
       if covering.0 || covering.1 {
         self.covered(covering)?;
-        self.text(run)?;
+        self.highlighted_text(line, at, next, &mut cursor)?;
         self.close("span")?;
       } else {
-        self.text(run)?;
+        self.highlighted_text(line, at, next, &mut cursor)?;
       }
       at = next;
     }
+  }
+
+  /// Writes bytes `from..to` of `line`, wrapping each contiguous syntax run in `<span class="…">`
+  /// and coalescing adjacent runs that share the same [`Syntax`].
+  fn highlighted_text(
+    &mut self,
+    line: Line<'_>,
+    from: usize,
+    to: usize,
+    cursor: &mut RunCursor<'_>,
+  ) -> fmt::Result {
+    let base = line.span().start();
+    let text = line.text();
+    let mut pos = from;
+    let mut open_syntax: Option<Syntax> = None;
+
+    while pos < to {
+      let (next, syntax) = cursor.next_segment(pos, to);
+      debug_assert!(next > pos && next <= to);
+      if syntax != open_syntax {
+        if open_syntax.is_some() {
+          self.close("span")?;
+        }
+        if let Some(kind) = syntax {
+          self.open("span", &[class(Role::Syntax(kind))])?;
+        }
+        open_syntax = syntax;
+      }
+      self.text(&text[pos - base..next - base])?;
+      pos = next;
+    }
+
+    if open_syntax.is_some() {
+      self.close("span")?;
+    }
+    Ok(())
   }
 
   /// Opens the element around one run, in the roles of the marks covering it.

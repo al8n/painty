@@ -761,6 +761,28 @@ impl<'a> LineCells<'a> {
     Ok(())
   }
 
+  /// Writes `byte_start..byte_end` of this line with tabs expanded relative to 1-based
+  /// `start_column`, routing each placement unit through `emit` together with its absolute byte
+  /// start offset in the source.
+  pub(crate) fn write_expanded_range_with(
+    &self,
+    byte_start: usize,
+    byte_end: usize,
+    start_column: u64,
+    mut emit: impl FnMut(usize, &str, u64) -> fmt::Result,
+  ) -> fmt::Result {
+    let (start_rel, text) = self.range_with_start(byte_start, byte_end);
+    let abs_base = self.line.span().start() + start_rel;
+    for unit in Units::from_column(text, self.tab_width, start_column) {
+      emit(
+        abs_base + unit.start,
+        &text[unit.start..unit.end],
+        unit.cells,
+      )?;
+    }
+    Ok(())
+  }
+
   /// An absolute byte offset, clamped into the line and back onto a character boundary.
   fn clamp(&self, offset: usize) -> usize {
     let text = self.line.text();
@@ -782,6 +804,11 @@ impl<'a> LineCells<'a> {
 
   /// The line's text across `byte_start..byte_end`, moved onto character boundaries.
   fn range(&self, byte_start: usize, byte_end: usize) -> &'a str {
+    self.range_with_start(byte_start, byte_end).1
+  }
+
+  /// The line's text across `byte_start..byte_end` together with the aligned line-relative start.
+  fn range_with_start(&self, byte_start: usize, byte_end: usize) -> (usize, &'a str) {
     let text = self.line.text();
     let mut end = byte_end.min(text.len());
     while !text.is_char_boundary(end) {
@@ -791,7 +818,7 @@ impl<'a> LineCells<'a> {
     while start < end && !text.is_char_boundary(start) {
       start += 1;
     }
-    &text[start..end]
+    (start, &text[start..end])
   }
 
   /// The most of this line that `bytes` allows to be looked at, and whether that is all of it.

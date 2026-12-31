@@ -79,6 +79,7 @@
 //! | `painty-note` | an informational note, link line, or omitted marker | [`Role::Note`] |
 //! | `painty-insertion` | inserted text and `+` markers | [`Role::Insertion`] |
 //! | `painty-deletion` | removed text and `-` markers | [`Role::Deletion`] |
+//! | `painty-syntax-keyword`, `painty-syntax-type`, `painty-syntax-function`, `painty-syntax-variable`, `painty-syntax-property`, `painty-syntax-constant`, `painty-syntax-attribute`, `painty-syntax-string`, `painty-syntax-number`, `painty-syntax-comment`, `painty-syntax-operator`, `painty-syntax-punctuation` | syntax-highlighted source runs | [`Role::Syntax`] |
 //!
 //! # Two passes, because an SVG declares its size in its first element
 //!
@@ -129,7 +130,7 @@ use core::fmt;
 use std::string::String;
 
 use super::{paint::Surface, width::measured};
-use crate::{Color, Palette, Role, Severity, Style, escape::Escaped};
+use crate::{Color, Palette, Role, Severity, Style, Syntax, escape::Escaped};
 
 /// The cell width, in user units.
 ///
@@ -182,6 +183,18 @@ const fn class(role: Role) -> &'static str {
     Role::Insertion => "painty-insertion",
     Role::Deletion => "painty-deletion",
     Role::Code => "painty-code",
+    Role::Syntax(Syntax::Keyword) => "painty-syntax-keyword",
+    Role::Syntax(Syntax::Type) => "painty-syntax-type",
+    Role::Syntax(Syntax::Function) => "painty-syntax-function",
+    Role::Syntax(Syntax::Variable) => "painty-syntax-variable",
+    Role::Syntax(Syntax::Property) => "painty-syntax-property",
+    Role::Syntax(Syntax::Constant) => "painty-syntax-constant",
+    Role::Syntax(Syntax::Attribute) => "painty-syntax-attribute",
+    Role::Syntax(Syntax::String) => "painty-syntax-string",
+    Role::Syntax(Syntax::Number) => "painty-syntax-number",
+    Role::Syntax(Syntax::Comment) => "painty-syntax-comment",
+    Role::Syntax(Syntax::Operator) => "painty-syntax-operator",
+    Role::Syntax(Syntax::Punctuation) => "painty-syntax-punctuation",
   }
 }
 
@@ -202,12 +215,24 @@ const fn role_bit(role: Role) -> u64 {
     Role::Insertion => 10,
     Role::Deletion => 11,
     Role::Code => 12,
+    Role::Syntax(Syntax::Keyword) => 13,
+    Role::Syntax(Syntax::Type) => 14,
+    Role::Syntax(Syntax::Function) => 15,
+    Role::Syntax(Syntax::Variable) => 16,
+    Role::Syntax(Syntax::Property) => 17,
+    Role::Syntax(Syntax::Constant) => 18,
+    Role::Syntax(Syntax::Attribute) => 19,
+    Role::Syntax(Syntax::String) => 20,
+    Role::Syntax(Syntax::Number) => 21,
+    Role::Syntax(Syntax::Comment) => 22,
+    Role::Syntax(Syntax::Operator) => 23,
+    Role::Syntax(Syntax::Punctuation) => 24,
   };
   1u64 << index
 }
 
 /// Every role the stylesheet may write a rule for, in output order.
-const ROLES: [Role; 13] = [
+const ROLES: [Role; 25] = [
   Role::Severity(Severity::Error),
   Role::Severity(Severity::Warning),
   Role::Severity(Severity::Advice),
@@ -221,6 +246,18 @@ const ROLES: [Role; 13] = [
   Role::Insertion,
   Role::Deletion,
   Role::Code,
+  Role::Syntax(Syntax::Keyword),
+  Role::Syntax(Syntax::Type),
+  Role::Syntax(Syntax::Function),
+  Role::Syntax(Syntax::Variable),
+  Role::Syntax(Syntax::Property),
+  Role::Syntax(Syntax::Constant),
+  Role::Syntax(Syntax::Attribute),
+  Role::Syntax(Syntax::String),
+  Role::Syntax(Syntax::Number),
+  Role::Syntax(Syntax::Comment),
+  Role::Syntax(Syntax::Operator),
+  Role::Syntax(Syntax::Punctuation),
 ];
 
 /// The concrete colour an SVG has to name for a colour ANSI only names.
