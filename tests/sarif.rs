@@ -467,19 +467,24 @@ fn leading_bom_does_not_shift_line_one_columns() {
 
 #[test]
 fn log_refuses_further_writes_after_a_mid_result_failure() {
-  struct FailOnceWriter {
+  use core::cell::Cell;
+
+  struct FailOnceWriter<'a> {
     buf: String,
     fail_on_call: usize,
-    calls: usize,
+    calls: &'a Cell<usize>,
+    bytes_written: &'a Cell<usize>,
   }
 
-  impl core::fmt::Write for FailOnceWriter {
+  impl core::fmt::Write for FailOnceWriter<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-      self.calls += 1;
-      if self.calls == self.fail_on_call {
+      let n = self.calls.get() + 1;
+      self.calls.set(n);
+      if n == self.fail_on_call {
         return Err(core::fmt::Error);
       }
       self.buf.push_str(s);
+      self.bytes_written.set(self.buf.len());
       Ok(())
     }
   }
@@ -495,50 +500,61 @@ fn log_refuses_further_writes_after_a_mid_result_failure() {
   );
 
   // First determine how many write calls `begin` makes, then fail mid-way through `result`.
+  let probe_calls = Cell::new(0);
+  let probe_bytes = Cell::new(0);
   let mut probe = FailOnceWriter {
     buf: String::new(),
     fail_on_call: usize::MAX,
-    calls: 0,
+    calls: &probe_calls,
+    bytes_written: &probe_bytes,
   };
   let _ = sarif.begin(&mut probe).unwrap();
-  let head_calls = probe.calls;
+  let head_calls = probe_calls.get();
 
+  let calls = Cell::new(0);
+  let bytes_written = Cell::new(0);
   let mut writer = FailOnceWriter {
     buf: String::new(),
     fail_on_call: head_calls + 3,
-    calls: 0,
+    calls: &calls,
+    bytes_written: &bytes_written,
   };
   let mut log = sarif.begin(&mut writer).unwrap();
   assert!(log.result(&diag, &inputs).is_err());
-  let len_after_fail = writer.buf.len();
-  let calls_after_fail = writer.calls;
+  let len_after_fail = bytes_written.get();
+  let calls_after_fail = calls.get();
 
   // Writer now succeeds again, yet the log must keep refusing and write zero bytes.
   assert!(log.result(&diag, &inputs).is_err());
   assert!(log.finish().is_err());
-  assert_eq!(writer.buf.len(), len_after_fail);
-  assert_eq!(writer.calls, calls_after_fail);
+  assert_eq!(bytes_written.get(), len_after_fail);
+  assert_eq!(calls.get(), calls_after_fail);
 }
 
 #[cfg(feature = "std")]
 #[test]
 fn log_io_refuses_further_writes_after_a_mid_result_failure() {
-  struct FailOnceIo {
+  use core::cell::Cell;
+
+  struct FailOnceIo<'a> {
     buf: Vec<u8>,
     fail_on_call: usize,
-    calls: usize,
+    calls: &'a Cell<usize>,
+    bytes_written: &'a Cell<usize>,
   }
 
-  impl std::io::Write for FailOnceIo {
+  impl std::io::Write for FailOnceIo<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-      self.calls += 1;
-      if self.calls == self.fail_on_call {
+      let n = self.calls.get() + 1;
+      self.calls.set(n);
+      if n == self.fail_on_call {
         return Err(std::io::Error::new(
           std::io::ErrorKind::BrokenPipe,
           "injected write failure",
         ));
       }
       self.buf.extend_from_slice(data);
+      self.bytes_written.set(self.buf.len());
       Ok(data.len())
     }
 
@@ -557,26 +573,32 @@ fn log_io_refuses_further_writes_after_a_mid_result_failure() {
     Location::new(0, Span::new(0, 1)),
   );
 
+  let probe_calls = Cell::new(0);
+  let probe_bytes = Cell::new(0);
   let mut probe = FailOnceIo {
     buf: Vec::new(),
     fail_on_call: usize::MAX,
-    calls: 0,
+    calls: &probe_calls,
+    bytes_written: &probe_bytes,
   };
   let _ = sarif.begin_io(&mut probe).unwrap();
-  let head_calls = probe.calls;
+  let head_calls = probe_calls.get();
 
+  let calls = Cell::new(0);
+  let bytes_written = Cell::new(0);
   let mut writer = FailOnceIo {
     buf: Vec::new(),
     fail_on_call: head_calls + 3,
-    calls: 0,
+    calls: &calls,
+    bytes_written: &bytes_written,
   };
   let mut log = sarif.begin_io(&mut writer).unwrap();
   assert!(log.result_io(&diag, &inputs).is_err());
-  let len_after_fail = writer.buf.len();
-  let calls_after_fail = writer.calls;
+  let len_after_fail = bytes_written.get();
+  let calls_after_fail = calls.get();
 
   assert!(log.result_io(&diag, &inputs).is_err());
   assert!(log.finish_io().is_err());
-  assert_eq!(writer.buf.len(), len_after_fail);
-  assert_eq!(writer.calls, calls_after_fail);
+  assert_eq!(bytes_written.get(), len_after_fail);
+  assert_eq!(calls.get(), calls_after_fail);
 }
