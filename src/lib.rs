@@ -1,4 +1,28 @@
-#![doc = include_str!("../README.md")]
+// The examples of the README need these features, and a gate in each of them would show on GitHub.
+#![cfg_attr(
+  all(
+    feature = "std",
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif",
+    feature = "tokora"
+  ),
+  doc = include_str!("../README.md")
+)]
+#![cfg_attr(
+  not(all(
+    feature = "std",
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif",
+    feature = "tokora"
+  )),
+  doc = "Draws a diagnostic with the source text that it is about. The README says how."
+)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
