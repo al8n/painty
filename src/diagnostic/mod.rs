@@ -180,6 +180,9 @@ impl<'a> Diagnostic<'a> {
   }
 
   /// Attaches related diagnostics drawn underneath this one.
+  ///
+  /// Each related diagnostic finds its lines by itself, so with many of them over a large text the
+  /// caller should give an indexed [`Source`](crate::Source).
   #[inline]
   #[must_use]
   pub const fn with_related(mut self, related: &'a [Diagnostic<'a>]) -> Self {
