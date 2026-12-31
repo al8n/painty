@@ -113,14 +113,19 @@ use syn::{
 /// [`the_file_list_is_the_whole_crate`] walks `src/` and checks it. `src/tokora.rs` is here whether
 /// or not its feature is on: `include_str!` reads the disk, not the build, which is what keeps the
 /// adapter under the same censuses as everything else.
-const CRATE: [(&str, &str); 35] = [
+const CRATE: [(&str, &str); 40] = [
   ("src/lib.rs", include_str!("../src/lib.rs")),
+  ("src/control.rs", include_str!("../src/control.rs")),
   ("src/elide/mod.rs", include_str!("../src/elide/mod.rs")),
+  ("src/github.rs", include_str!("../src/github.rs")),
   ("src/highlight.rs", include_str!("../src/highlight.rs")),
   ("src/input.rs", include_str!("../src/input.rs")),
   ("src/io.rs", include_str!("../src/io.rs")),
+  ("src/json.rs", include_str!("../src/json.rs")),
   ("src/link.rs", include_str!("../src/link.rs")),
+  ("src/lsp.rs", include_str!("../src/lsp.rs")),
   ("src/related.rs", include_str!("../src/related.rs")),
+  ("src/sarif.rs", include_str!("../src/sarif.rs")),
   ("src/suggest.rs", include_str!("../src/suggest.rs")),
   ("src/html/mod.rs", include_str!("../src/html/mod.rs")),
   ("src/escape/mod.rs", include_str!("../src/escape/mod.rs")),
@@ -869,7 +874,13 @@ fn pin<'a>(_witness: &'a ()) {
     let _: fn() -> Ordinal = Terminal::<Theme>::max_svg_message_bytes;
   }
 
-  #[cfg(any(feature = "terminal", feature = "html"))]
+  #[cfg(any(
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif"
+  ))]
   {
     use painty::{Highlight, SyntaxRun};
     let _: fn(&(dyn Highlight + 'a), Line<'_>, Count) -> Option<SyntaxRun> = Highlight::run;
