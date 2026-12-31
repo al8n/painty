@@ -119,18 +119,31 @@ pub(crate) fn fits(edits: &[Edit<'_>], inputs: &[Input<'_>]) -> bool {
 }
 
 /// Returns whether a suggestion with `edits` can be emitted as machine edits: non-empty, fits
-/// `inputs`, and every touched input carries an origin.
+/// `inputs`, every touched input carries an origin, and no two distinct touched inputs share the
+/// same origin string (which would emit duplicate artifact/document keys in JSON).
 #[cfg(any(feature = "lsp", feature = "sarif"))]
 pub(crate) fn is_writable(edits: &[Edit<'_>], inputs: &[Input<'_>]) -> bool {
   if edits.is_empty() || !fits(edits, inputs) {
     return false;
   }
-  edits.iter().all(|edit| {
-    usize::try_from(edit.source())
-      .ok()
-      .and_then(|idx| inputs.get(idx))
-      .is_some_and(|input| input.origin().is_some())
-  })
+  let mut after_a = None;
+  while let Some((first_a, src_a)) = next_input(edits, after_a) {
+    after_a = Some(first_a);
+    let Some(origin_a) = inputs.get(src_a).and_then(|input| input.origin()) else {
+      return false;
+    };
+    let mut after_b = Some(first_a);
+    while let Some((first_b, src_b)) = next_input(edits, after_b) {
+      after_b = Some(first_b);
+      let Some(origin_b) = inputs.get(src_b).and_then(|input| input.origin()) else {
+        return false;
+      };
+      if origin_a == origin_b {
+        return false;
+      }
+    }
+  }
+  true
 }
 
 #[cfg(any(feature = "terminal", feature = "html"))]

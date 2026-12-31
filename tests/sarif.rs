@@ -282,6 +282,29 @@ fn a_suggestion_that_does_not_fit_is_no_fix() {
     serde_json::from_str(&write_result(&Sarif::new("tool"), &diag, &inputs)).unwrap();
   assert!(val.get("fixes").is_none());
   assert_eq!(val["message"]["text"], "err\nhelp: bad fix");
+
+  // Two distinct inputs sharing one origin URI would name the same artifact twice in a fix, so
+  // the suggestion is left out of `fixes` and remains in `message.text`.
+  let dup_inputs = [
+    Input::new(Source::new("abcdef")).with_origin("same.rs"),
+    Input::new(Source::new("ghijkl")).with_origin("same.rs"),
+  ];
+  let cross_edits = [
+    Edit::new(0, Span::new(0, 3), "x"),
+    Edit::new(1, Span::new(0, 3), "y"),
+  ];
+  let dup_sugg = [Suggestion::new("duplicate origin", &cross_edits)];
+  let dup_diag = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(0, 3)),
+  )
+  .with_suggestions(&dup_sugg);
+  let dup_val: Value =
+    serde_json::from_str(&write_result(&Sarif::new("tool"), &dup_diag, &dup_inputs)).unwrap();
+  assert!(dup_val.get("fixes").is_none());
+  assert_eq!(dup_val["message"]["text"], "err\nhelp: duplicate origin");
 }
 
 #[test]

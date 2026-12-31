@@ -350,6 +350,28 @@ fn a_suggestion_that_does_not_fit_is_no_code_action() {
   // Still appears in `message` as `help: needs uri`.
   let diag_json = write_diag(&Lsp::new(), &diag_no_uri, &no_origin_inputs);
   assert!(diag_json.contains("help: needs uri"));
+
+  // Two distinct inputs sharing one origin URI would collide as JSON object keys in
+  // `edit.changes`, so the suggestion is omitted from code actions and stays in `message`.
+  let dup_inputs = [
+    Input::new(Source::new("abcdef")).with_origin("file:///same.rs"),
+    Input::new(Source::new("ghijkl")).with_origin("file:///same.rs"),
+  ];
+  let cross_edits = [
+    Edit::new(0, Span::new(0, 3), "x"),
+    Edit::new(1, Span::new(0, 3), "y"),
+  ];
+  let dup_sugg = [Suggestion::new("duplicate origin", &cross_edits)];
+  let dup_diag = Diagnostic::new(
+    "E1",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(0, 3)),
+  )
+  .with_suggestions(&dup_sugg);
+  assert_eq!(write_actions(&Lsp::new(), &dup_diag, &dup_inputs), "[]");
+  let dup_diag_json = write_diag(&Lsp::new(), &dup_diag, &dup_inputs);
+  assert!(dup_diag_json.contains("help: duplicate origin"));
 }
 
 #[test]
