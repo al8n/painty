@@ -99,7 +99,7 @@
 
 use painty::{
   Ansi16, Color, Diagnostic, Edit, Line, LineBreak, LineIndex, LineIndexError, Location,
-  PathSegment, Position, Region, RegionLine, Source, Span,
+  PathSegment, Position, Region, RegionLine, Source, Span, Suggestion,
 };
 use syn::{
   Item, Type, Visibility,
@@ -113,13 +113,14 @@ use syn::{
 /// [`the_file_list_is_the_whole_crate`] walks `src/` and checks it. `src/tokora.rs` is here whether
 /// or not its feature is on: `include_str!` reads the disk, not the build, which is what keeps the
 /// adapter under the same censuses as everything else.
-const CRATE: [(&str, &str); 33] = [
+const CRATE: [(&str, &str); 34] = [
   ("src/lib.rs", include_str!("../src/lib.rs")),
   ("src/elide/mod.rs", include_str!("../src/elide/mod.rs")),
   ("src/input.rs", include_str!("../src/input.rs")),
   ("src/io.rs", include_str!("../src/io.rs")),
   ("src/link.rs", include_str!("../src/link.rs")),
   ("src/related.rs", include_str!("../src/related.rs")),
+  ("src/suggest.rs", include_str!("../src/suggest.rs")),
   ("src/html/mod.rs", include_str!("../src/html/mod.rs")),
   ("src/escape/mod.rs", include_str!("../src/escape/mod.rs")),
   (
@@ -809,6 +810,7 @@ fn pin<'a>(_witness: &'a ()) {
 
   let _: fn() -> Count = Diagnostic::max_related_depth;
   let _: fn() -> Count = Diagnostic::max_related;
+  let _: fn() -> Count = Suggestion::max_edits;
 
   let _: fn(Count, Count) -> Span = Span::new;
   let _: fn(Count) -> Span = Span::empty;
