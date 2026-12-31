@@ -390,19 +390,18 @@ fn edits_within_uinteger(
 }
 
 /// Clamps an LSP `(line, character)` pair to `0..=MAX_UINTEGER`.
+///
+/// A position past the last representable line clamps both coordinates to `(MAX_UINTEGER,
+/// MAX_UINTEGER)` so an end position never sorts before a start position on line `MAX_UINTEGER`.
 #[inline]
 const fn clamp_position(line: u64, character: u64) -> (u64, u64) {
-  let l = if line > MAX_UINTEGER {
-    MAX_UINTEGER
+  if line > MAX_UINTEGER {
+    (MAX_UINTEGER, MAX_UINTEGER)
+  } else if character > MAX_UINTEGER {
+    (line, MAX_UINTEGER)
   } else {
-    line
-  };
-  let c = if character > MAX_UINTEGER {
-    MAX_UINTEGER
-  } else {
-    character
-  };
-  (l, c)
+    (line, character)
+  }
 }
 
 fn write_location_range(
@@ -539,6 +538,12 @@ mod tests {
   fn positions_above_lsp_uinteger_clamp_to_max() {
     assert_eq!(
       clamp_position(MAX_UINTEGER, MAX_UINTEGER),
+      (2_147_483_647, 2_147_483_647)
+    );
+    assert_eq!(clamp_position(MAX_UINTEGER, 42), (2_147_483_647, 42));
+    assert_eq!(clamp_position(10, MAX_UINTEGER + 1), (10, 2_147_483_647));
+    assert_eq!(
+      clamp_position(MAX_UINTEGER + 1, 0),
       (2_147_483_647, 2_147_483_647)
     );
     assert_eq!(
