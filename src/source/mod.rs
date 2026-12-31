@@ -489,7 +489,7 @@ impl<'a> Source<'a> {
   /// Constant time with [`Source::with_index`]; linear in the length of the preceding line
   /// otherwise. Used by context-line rendering to walk backward from an anchor without rescanning
   /// from the top of the text.
-  #[cfg(any(feature = "terminal", feature = "html"))]
+  #[cfg(any(feature = "terminal", feature = "html", feature = "sarif"))]
   pub(crate) fn line_before(&self, line: Line<'a>) -> Option<Line<'a>> {
     let prev_number = line.number().checked_sub(1)?;
     if prev_number == 0 {

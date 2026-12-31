@@ -1502,23 +1502,7 @@ impl Iterator for Units<'_> {
 /// reaches the terminal through a sanitizer that asks this and nothing else, so a live C0 cursor
 /// movement went into the frame at every capability. A lookup that answers "what is this
 /// character's picture" cannot also answer "does this caller expand it".
-pub(crate) fn control_picture(character: char) -> Option<char> {
-  /// The Control Pictures block, U+2400 upwards, in code point order — so the picture for a C0
-  /// character is at its own index. Written out rather than computed as `0x2400 + n`, because that
-  /// arithmetic needs a `u32` and the numeric rule places every integer in `src/`; a scalar value
-  /// is `char`'s business and not one of painty's numbers. A test walks the table against
-  /// `char::from_u32` so the transcription is checked rather than trusted.
-  const C0: [char; 32] = [
-    '␀', '␁', '␂', '␃', '␄', '␅', '␆', '␇', '␈', '␉', '␊', '␋', '␌', '␍', '␎', '␏', '␐', '␑', '␒',
-    '␓', '␔', '␕', '␖', '␗', '␘', '␙', '␚', '␛', '␜', '␝', '␞', '␟',
-  ];
-  match character {
-    '\0'..='\u{1f}' => C0.get(character as usize).copied(),
-    '\u{7f}' => Some('\u{2421}'),
-    '\u{80}'..='\u{9f}' => Some('\u{fffd}'),
-    _ => None,
-  }
-}
+pub(crate) use crate::control::control_picture;
 
 /// Whether any character in `cluster` needs a stand-in.
 ///
