@@ -682,7 +682,7 @@ fn bench_notes_suggestion_related(c: &mut Criterion) {
   let related = [
     Diagnostic::new(
       "E0001::first",
-      Severity::Note,
+      Severity::Warning,
       &rel1_msg,
       Location::new(0, Span::new(SMALL_FIRST_SPAN.start, SMALL_FIRST_SPAN.end)),
     )
