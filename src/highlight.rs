@@ -51,6 +51,7 @@ pub trait Highlight: Sync + RefUnwindSafe {
 /// Enforces the progress law (`end > from` and `start < end`): any violation or run starting at or
 /// past `drawn_end` terminates querying for the remainder of the row, bounding calls to at most
 /// `(drawn_end - drawn_start) + 1`.
+#[cfg(any(feature = "terminal", feature = "html"))]
 pub(crate) struct RunCursor<'a> {
   highlight: Option<&'a dyn Highlight>,
   line: Line<'a>,
@@ -60,6 +61,7 @@ pub(crate) struct RunCursor<'a> {
   done: bool,
 }
 
+#[cfg(any(feature = "terminal", feature = "html"))]
 impl<'a> RunCursor<'a> {
   /// Creates a pull cursor covering absolute bytes `drawn_start..drawn_end` of `line`.
   #[inline]

@@ -24,6 +24,9 @@ alloc = []
 std = ["anstyle?/std"]
 terminal = ["alloc", "dep:unicode-width", "dep:unicode-segmentation", "dep:anstyle"]
 html = []
+github = []
+lsp = []
+sarif = []
 model = []
 # A second surface under the terminal renderer rather than a renderer of its own, which is why it
 # implies `terminal` and brings no dependency — see `Terminal::render_svg`.
@@ -50,6 +53,7 @@ unicode-width = { version = "=0.2.3", optional = true }
 # "no dependencies at all" invariant still holds.
 html5ever = "0.40"
 proc-macro2 = { version = "1", features = ["span-locations"] }
+serde_json = "1"
 syn = { version = "3", features = ["full", "visit"] }
 
 [[test]]
@@ -91,6 +95,18 @@ required-features = ["terminal", "html"]
 [[test]]
 name = "highlight"
 required-features = ["terminal", "html"]
+
+[[test]]
+name = "github"
+required-features = ["github"]
+
+[[test]]
+name = "lsp"
+required-features = ["lsp"]
+
+[[test]]
+name = "sarif"
+required-features = ["sarif"]
 
 # The example writes the goldens the test above compares against, so the two carry the same
 # requirement. Without it, a feature set that omits `svg` still builds the example and fails on a

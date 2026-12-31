@@ -499,7 +499,7 @@ impl Page<'_> {
   fn render<'a>(&mut self, diagnostic: &Diagnostic<'a>, inputs: &[Input<'a>]) -> fmt::Result {
     related::walk(diagnostic, self.related_depth, |event| match event {
       related::Event::Enter(current, depth) => self.render_one(current, inputs, depth > 0),
-      related::Event::Omitted(_) => {
+      related::Event::Omitted(..) => {
         self.open("p", &["painty-omitted"])?;
         self.markup("(more related diagnostics not shown)")?;
         self.close("p")?;

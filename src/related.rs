@@ -10,11 +10,20 @@ const MAX_RELATED: usize = Diagnostic::max_related();
 
 /// One step of a bounded pre-order walk over a diagnostic tree.
 pub(crate) enum Event<'a> {
-  /// Entering a drawn diagnostic (`depth == 0` for the root).
-  Enter(&'a Diagnostic<'a>, usize),
-  /// Related diagnostics were omitted by the depth or count ceiling; `usize` is the depth where
-  /// the first omitted diagnostic would have begun (`parent_depth + 1`).
-  Omitted(usize),
+  /// Entering a drawn diagnostic (`depth == 0` for the root under features that inspect nesting).
+  Enter(
+    &'a Diagnostic<'a>,
+    #[cfg(any(
+      feature = "terminal",
+      feature = "html",
+      feature = "lsp",
+      feature = "sarif"
+    ))]
+    usize,
+  ),
+  /// Related diagnostics were omitted by the depth or count ceiling; under `terminal`, carries
+  /// the depth where the first omitted diagnostic would have begun (`parent_depth + 1`).
+  Omitted(#[cfg(feature = "terminal")] usize),
   /// Leaving a drawn diagnostic after its children and any omitted marker under it.
   Leave,
 }
@@ -31,13 +40,25 @@ pub(crate) fn walk<'a, E>(
   let mut stack: [(&'a [Diagnostic<'a>], usize); MAX_DEPTH] = [(&[], 0); MAX_DEPTH];
   let mut drawn_related: usize = 0;
 
-  visit(Event::Enter(root, 0))?;
+  visit(Event::Enter(
+    root,
+    #[cfg(any(
+      feature = "terminal",
+      feature = "html",
+      feature = "lsp",
+      feature = "sarif"
+    ))]
+    0,
+  ))?;
   if root.related().is_empty() {
     visit(Event::Leave)?;
     return Ok(());
   }
   if max_depth == 0 {
-    visit(Event::Omitted(1))?;
+    visit(Event::Omitted(
+      #[cfg(feature = "terminal")]
+      1,
+    ))?;
     visit(Event::Leave)?;
     return Ok(());
   }
@@ -52,7 +73,10 @@ pub(crate) fn walk<'a, E>(
       continue;
     }
     if drawn_related >= MAX_RELATED {
-      visit(Event::Omitted(depth))?;
+      visit(Event::Omitted(
+        #[cfg(feature = "terminal")]
+        depth,
+      ))?;
       while depth > 0 {
         depth -= 1;
         visit(Event::Leave)?;
@@ -65,12 +89,24 @@ pub(crate) fn walk<'a, E>(
     drawn_related += 1;
 
     let child_depth = depth;
-    visit(Event::Enter(child, child_depth))?;
+    visit(Event::Enter(
+      child,
+      #[cfg(any(
+        feature = "terminal",
+        feature = "html",
+        feature = "lsp",
+        feature = "sarif"
+      ))]
+      child_depth,
+    ))?;
 
     if child.related().is_empty() {
       visit(Event::Leave)?;
     } else if child_depth == max_depth {
-      visit(Event::Omitted(child_depth + 1))?;
+      visit(Event::Omitted(
+        #[cfg(feature = "terminal")]
+        (child_depth + 1),
+      ))?;
       visit(Event::Leave)?;
     } else {
       stack[depth] = (child.related(), 0);

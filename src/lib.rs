@@ -19,26 +19,74 @@ mod style;
 // lines are left out: two copies of that rule produced a diagnostic whose two renderings disagreed
 // about which source a reader was shown. And for escaping, once there was a second markup output —
 // the SVG surface is XML, which wants the same five characters HTML does.
+#[cfg(any(feature = "terminal", feature = "github"))]
+mod control;
 #[cfg(any(feature = "terminal", feature = "html"))]
 mod elide;
 #[cfg(any(feature = "html", feature = "svg"))]
 mod escape;
-#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "github",
+  feature = "lsp",
+  feature = "sarif"
+))]
 mod highlight;
-#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "github",
+  feature = "lsp",
+  feature = "sarif"
+))]
 mod input;
-#[cfg(all(feature = "std", any(feature = "terminal", feature = "html")))]
+#[cfg(all(
+  feature = "std",
+  any(
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif"
+  )
+))]
 mod io;
-#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg(any(feature = "lsp", feature = "sarif"))]
+mod json;
+#[cfg(any(feature = "terminal", feature = "html", feature = "lsp"))]
 mod link;
-#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "github",
+  feature = "lsp",
+  feature = "sarif"
+))]
 mod related;
-#[cfg(any(feature = "terminal", feature = "html"))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "lsp",
+  feature = "sarif"
+))]
 mod suggest;
+
+#[cfg(feature = "github")]
+#[cfg_attr(docsrs, doc(cfg(feature = "github")))]
+pub mod github;
 
 #[cfg(feature = "html")]
 #[cfg_attr(docsrs, doc(cfg(feature = "html")))]
 pub mod html;
+
+#[cfg(feature = "lsp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lsp")))]
+pub mod lsp;
+
+#[cfg(feature = "sarif")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sarif")))]
+pub mod sarif;
 
 #[cfg(feature = "terminal")]
 #[cfg_attr(docsrs, doc(cfg(feature = "terminal")))]
@@ -52,11 +100,41 @@ pub use diagnostic::{
   Applicability, Diagnostic, Edit, Label, Location, Note, NoteKind, PathSegment, Severity, Span,
   Suggestion,
 };
-#[cfg(any(feature = "terminal", feature = "html"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "github",
+  feature = "lsp",
+  feature = "sarif"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif"
+  )))
+)]
 pub use highlight::{Highlight, SyntaxRun};
-#[cfg(any(feature = "terminal", feature = "html"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "terminal", feature = "html"))))]
+#[cfg(any(
+  feature = "terminal",
+  feature = "html",
+  feature = "github",
+  feature = "lsp",
+  feature = "sarif"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(
+    feature = "terminal",
+    feature = "html",
+    feature = "github",
+    feature = "lsp",
+    feature = "sarif"
+  )))
+)]
 pub use input::Input;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
