@@ -91,7 +91,18 @@ impl<'a> RunCursor<'a> {
   /// Pulls the next valid run with bytes to colour at or after `self.from`, or marks the cursor
   /// done.
   fn pull(&mut self) {
+    let base = self.line.span().start();
+    let text = self.line.text();
     loop {
+      // Advance `self.from` forward to a UTF-8 character boundary on `self.line` before asking
+      // so `Highlight::run` is never asked at a mid-character byte offset.
+      if self.from >= base && self.from < base + text.len() {
+        let mut rel = self.from - base;
+        while rel < text.len() && !text.is_char_boundary(rel) {
+          rel += 1;
+        }
+        self.from = base + rel;
+      }
       if self.done || self.from >= self.drawn_end {
         self.done = true;
         self.current = None;
