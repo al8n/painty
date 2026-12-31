@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-Renders a diagnostic and its source text to a terminal or HTML.
+Renders a diagnostic and its source text to a terminal, HTML, SVG, or machine formats.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/painty-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Fpainty" height="22">
@@ -19,29 +19,43 @@ Renders a diagnostic and its source text to a terminal or HTML.
 
 ## Status
 
-Resolution has landed: a diagnostic and the source text it points into go in, and lines, character
-columns, excerpts and the lines a multi-line span covers come out. On top of it sit the terminal
-renderer in four styles (`rustc`, `miette`, `ariadne` and `codespan`), an HTML renderer, and an SVG
-surface for the terminal render. The `model` feature, an export of the resolved model for native
-UIs, is reserved and implements nothing.
+`painty` implements a complete diagnostic resolution and rendering pipeline:
+
+- **Resolution (`default`, `no_std`, zero dependencies):** byte offsets to lines, character
+  columns, excerpts, multi-line walks, and an opt-in pre-built `LineIndex` / `LineIndexBuf`.
+- **Terminal (`terminal`, `no_std` + `alloc`):** four styles (`rustc`, `miette`, `ariadne`,
+  `codespan`), long-line windowing (`with_width`, default 140 cells), surrounding context lines
+  (`with_context_lines`), reusable `Scratch` buffers with fallible `try_reserve`, ordered notes,
+  structured suggestions (`+` / `-` diffs), bounded nested related diagnostics, OSC 8 hyperlinks
+  and link lines, pull-based syntax highlighting (`Highlight`), `Display` wrappers, and
+  `std::io::Write` adapters.
+- **HTML (`html`, `no_std`, allocation-free) and SVG (`svg`, `no_std` + `alloc`):** semantic
+  `painty-` markup and standalone monospace SVG images with per-role stylesheets.
+- **Machine formats (`github`, `lsp`, `sarif`, each `no_std` and zero dependencies):** GitHub
+  Actions workflow commands, Language Server Protocol diagnostics and code actions, and SARIF
+  2.1.0 logs.
+- **Reserved:** the `model` feature, an export of the resolved model for native UIs, is reserved
+  and implements nothing yet.
 
 ### Caller text never steers the terminal
 
 Diagnostic text and the source it points into are caller-supplied, so every control character in
-either — the message, the code, the origin, a label, a note, a link line, the excerpt — is replaced
-by a visible stand-in before it is written: ESC reads as `␛`, DEL as `␡`, and C1, which has no
-picture, as the replacement character. (A tab in source text is expanded to its tab stop instead.)
-This holds in every style and at every colour capability, including `ColorCapability::None`, which
-promises no escape sequences at all. A stand-in is one cell wide, so no marker moves. Clickable
-links (`with_hyperlinks`, HTML anchors) accept only `http://` and `https://` URI characters up to
-2,083 bytes, and OSC 8 is never emitted at `ColorCapability::None`.
+either — the message, the code, the origin, a label, a note, a suggestion, a link line, the
+excerpt — is replaced by a visible stand-in before it is written: ESC reads as `␛`, DEL as `␡`,
+and C1, which has no picture, as the replacement character. (A tab in source text is expanded to
+its tab stop instead.) This holds in every style and at every colour capability, including
+`ColorCapability::None`, which promises no escape sequences at all. A stand-in is one cell wide,
+so no marker moves. Clickable links (`with_hyperlinks`, HTML anchors, LSP `codeDescription`)
+accept only `http://` and `https://` URI characters up to 2,083 bytes, and OSC 8 is never emitted
+at `ColorCapability::None`.
 
 ## Overview
 
 A diagnostic is worth more when it does not know how it will be displayed. A producer — a parser, a
-validator, a linter — describes what went wrong as structure: a code, a severity, positions, labels
-and a help line. `painty` is the other half of that split: give it such a description and the text
-it points into, and it produces something a human, a browser or a native UI can read.
+validator, a linter — describes what went wrong as structure: a code, a severity, positions,
+labels, notes, suggestions, related diagnostics, and an optional rule URL. `painty` is the other
+half of that split: give it such a description and the text it points into, and it produces
+something a human, a browser, an IDE, or a CI pipeline can read.
 
 `miette` and `ariadne` are renderers too, but both require `std`, both own their strings, and both
 tie how a diagnostic is drawn to the type that carries it. `painty` takes plain borrowed data over
@@ -57,10 +71,11 @@ painty = { version = "0.1.0", features = ["terminal", "html"] }
 ### Describe a diagnostic
 
 A `Diagnostic` is borrowed data: a code, a severity, a message, a primary position, and optionally
-labels, ordered notes (`Note::note` / `Note::help`), suggestions, related diagnostics, a rule URL,
-and unnecessary/deprecated flags. A `Location` is an input number and a byte span (or
-`Location::entire`, for a whole input); the number indexes the list of inputs a renderer is given.
-Resolving a span against a `Source` needs no feature.
+labels, ordered notes (`Note::note` / `Note::help`), structured suggestions (`Suggestion` /
+`Edit` / `Applicability`), nested related diagnostics, a rule URL, and `unnecessary` /
+`deprecated` flags. A `Location` is an input number and a byte span (or `Location::entire`, for a
+whole input); the number indexes the list of inputs a renderer is given. Resolving a span against
+a `Source` needs no feature.
 
 ```rust
 use painty::{Diagnostic, Label, Location, Note, Severity, Source, Span};
@@ -87,21 +102,27 @@ assert_eq!((region.start().line(), region.start().column()), (3, 3));
 ```
 
 `Source::new` scans from the start of the text on each lookup; when resolving or rendering many
-diagnostics against the same file, build a `LineIndex` (or `LineIndexBuf` with `std`) once and
-pass it to `Source::with_index` so every lookup binary-searches the line table instead.
+diagnostics against the same file, build a `LineIndex` (or `LineIndexBuf` with `alloc` or `std`)
+once and pass it to `Source::with_index` so every lookup binary-searches the line table instead.
 
 ### Render it to a terminal
 
 With the `terminal` feature, `Terminal::render` writes a diagnostic against the inputs its locations
-point into. `Terminal::plain()` draws in the `rustc` style with no colour.
+point into. `Terminal::plain()` draws in the `rustc` style with no colour, a 140-cell window on
+long lines (`with_width`), and configurable surrounding context (`with_context_lines`).
 
 ```rust
 # #[cfg(feature = "terminal")] {
-use painty::{Diagnostic, Input, Location, Note, Severity, Source, Span, terminal::Terminal};
+use painty::{
+  Diagnostic, Edit, Input, Location, Note, Severity, Source, Span, Suggestion,
+  terminal::{Scratch, Terminal},
+};
 
 let text = "type Widget {\n  width: Int\n  width: Int\n}\n";
 let message = "`width` is defined twice";
 let notes = [Note::help("rename one of the two definitions")];
+let edits = [Edit::new(0, Span::new(29, 34), "width2")];
+let suggestions = [Suggestion::new("rename the second field", &edits)];
 let diagnostic = Diagnostic::new(
   "mylang::schema::duplicate-field",
   Severity::Error,
@@ -109,14 +130,21 @@ let diagnostic = Diagnostic::new(
   Location::new(0, Span::new(29, 34)),
 )
 .with_primary_label("redefined here")
-.with_notes(&notes);
+.with_notes(&notes)
+.with_suggestions(&suggestions);
 
 let inputs = [Input::new(Source::new(text)).with_origin("widget.graphql")];
 
+let mut scratch = Scratch::new();
 let mut out = String::new();
-Terminal::plain().render(&diagnostic, &inputs, &mut out).unwrap();
+Terminal::plain()
+  .with_width(100)
+  .with_context_lines(1, 0)
+  .render_with(&mut scratch, &diagnostic, &inputs, &mut out)
+  .unwrap();
 assert!(out.starts_with("error[mylang::schema::duplicate-field]: `width` is defined twice\n"));
 assert!(out.contains("  |   ^^^^^ redefined here\n"));
+assert!(out.contains("width2"));
 
 // The same diagnostic in another style.
 let mut boxed = String::new();
@@ -125,18 +153,11 @@ assert!(boxed.contains("┗━━ redefined here"));
 # }
 ```
 
-```text
-error[mylang::schema::duplicate-field]: `width` is defined twice
- --> widget.graphql:3:3
-  |
-3 |   width: Int
-  |   ^^^^^ redefined here
-  |
-  = help: rename one of the two definitions
-```
-
 `like_rustc()`, `like_miette()`, `like_ariadne()` and `like_codespan()` pick the style. A style
-changes glyphs and layout; which source is marked is the same in all four.
+changes glyphs and layout; which source is marked is the same in all four. Reusing a `Scratch`
+across diagnostics avoids repeated allocations and returns `fmt::Error` instead of aborting if
+memory reservation fails. `Terminal::display` and `Html::display` wrap a render in `core::fmt::Display`,
+and `render_io` / `render_io_with` write directly to any `std::io::Write` when `std` is enabled.
 
 Colour is opt-in. `Terminal::plain()` writes no escape sequences, and `with_capability` turns on as
 much colour as the output can carry. `ColorChoice` resolves the usual `NO_COLOR`, `CLICOLOR_FORCE`,
@@ -153,6 +174,47 @@ let terminal = Terminal::plain().with_capability(ColorChoice::Auto.resolve(&envi
 
 // A caller's `--color=never` is not overruled by the environment.
 assert_eq!(ColorChoice::Never.resolve(&environment), ColorCapability::None);
+# }
+```
+
+### Highlight source rows
+
+`painty` knows no language. Implement `Highlight` to classify bytes of drawn lines lazily, attach
+it to an `Input` with `Input::with_highlight`, and both terminal and HTML/SVG renderers pull runs
+only for the drawn byte window while keeping diagnostic marks above syntax colours.
+
+```rust
+# #[cfg(feature = "terminal")] {
+use painty::{
+  Diagnostic, Highlight, Input, Line, Location, Severity, Source, Span, Syntax, SyntaxRun,
+  terminal::{ColorCapability, Terminal},
+};
+
+struct KeywordType;
+
+impl Highlight for KeywordType {
+  fn run(&self, line: Line<'_>, from: usize) -> Option<SyntaxRun> {
+    let start = line.span().start();
+    if from < start + 4 && line.text().starts_with("type") {
+      Some(SyntaxRun::new(Span::new(start, start + 4), Syntax::Keyword))
+    } else {
+      None
+    }
+  }
+}
+
+let text = "type Widget {}\n";
+let msg = "empty object type";
+let diagnostic = Diagnostic::new("E001", Severity::Error, &msg, Location::new(0, Span::new(5, 11)));
+let hl = KeywordType;
+let inputs = [Input::new(Source::new(text)).with_highlight(&hl)];
+
+let mut out = String::new();
+Terminal::plain()
+  .with_capability(ColorCapability::Ansi16)
+  .render(&diagnostic, &inputs, &mut out)
+  .unwrap();
+assert!(out.contains("Widget"));
 # }
 ```
 
@@ -193,12 +255,52 @@ The caller's text is escaped, so none of it reaches the page as markup. With the
 `Terminal::render_svg` takes the arguments `render` does and writes the same render as an SVG
 image.
 
+### Emit machine formats
+
+With `github`, `lsp`, or `sarif` enabled, the same `Diagnostic` and `Input` slice write directly
+into any `core::fmt::Write` (or `std::io::Write` with `std`) without pulling in extra crates:
+
+```rust
+# #[cfg(all(feature = "github", feature = "lsp", feature = "sarif"))] {
+use painty::{
+  Diagnostic, Input, Location, Severity, Source, Span,
+  github::Github,
+  lsp::{Lsp, PositionEncoding},
+  sarif::{Rule, Sarif},
+};
+
+let text = "type Widget {\n  width: Int\n}\n";
+let msg = "duplicate field `width`";
+let diagnostic = Diagnostic::new("E001", Severity::Error, &msg, Location::new(0, Span::new(16, 21)));
+let inputs = [Input::new(Source::new(text)).with_origin("widget.graphql")];
+
+let mut gh = String::new();
+Github::new().write(&diagnostic, &inputs, &mut gh).unwrap();
+assert!(gh.starts_with("::error file=widget.graphql,line=2,"));
+
+let mut lsp = String::new();
+Lsp::new()
+  .with_encoding(PositionEncoding::Utf16)
+  .write_diagnostic(&diagnostic, &inputs, &mut lsp)
+  .unwrap();
+assert!(lsp.contains(r#""code":"E001""#));
+
+let rules = [Rule::new("E001")];
+let sarif_writer = Sarif::new("mylang").with_rules(&rules);
+let mut sarif = String::new();
+let mut log = sarif_writer.begin(&mut sarif).unwrap();
+log.result(&diagnostic, &inputs).unwrap();
+log.finish().unwrap();
+assert!(sarif.contains(r#""version":"2.1.0""#));
+# }
+```
+
 ## Rendering tokora diagnostics
 
 With the `tokora` feature, `painty::tokora::adapt` reads a `&dyn tokora::diagnostic::Diagnose`
 (tokora 0.14) into a `Diagnostic`, so any front end whose errors implement that contract renders
-through the same renderers. `painty` allocates nothing, so the labels and the result path land in
-buffers you supply, usually arrays on the stack.
+through the same renderers. `painty` allocates nothing, so the labels, result path, and notes land
+in buffers you supply, usually arrays on the stack.
 
 ```rust
 # #[cfg(all(feature = "tokora", feature = "terminal"))] {
@@ -252,16 +354,18 @@ written against a hand-rolled error type and run in a build with no dependencies
 
 ```text
 Layer 1 — the description     a Diagnostic: code, severity, primary position, labels,
-                              result path, help. Borrowed data, no trait, no dependency.
+                              result path, notes, suggestions, related diagnostics,
+                              rule URL, flags. Borrowed data, no trait, no dependency.
 
 Layer 2 — resolution          byte offset -> (line, column); excerpt extraction;
-                              the lines a region is drawn on.
+                              the lines a region is drawn on; optional LineIndex.
                               Borrows from the source, allocation-free.
                               THE PUBLIC DATA MODEL
 
-Layer 3 — outputs             terminal (ANSI) — four styles
+Layer 3 — outputs             terminal (ANSI) — four styles, windowing, highlights
                               HTML (elements and classes) — a peer of the terminal
                               SVG — the terminal render, written to a second surface
+                              GitHub, LSP, SARIF — dependency-free machine writers
                               model export for native UIs — reserved, unimplemented
 ```
 
@@ -339,14 +443,18 @@ them: the crate is `no_std` and dependency-free until a caller asks for somethin
 | `terminal`  | `alloc`    | `unicode-width`, `unicode-segmentation`, `anstyle` | the terminal renderer: cell arithmetic, `Scratch`, colour detection, ANSI (`no_std` with `alloc`)  |
 | `html`      | —          | —                                                  | the HTML renderer: escaping and CSS classes, still `no_std` and allocation-free                    |
 | `svg`       | `terminal` | —                                                  | `Terminal::render_svg`: the same render, as an SVG image of a terminal (`no_std` with `alloc`)     |
+| `github`    | —          | —                                                  | `painty::github`: GitHub Actions workflow commands (`no_std`, no dependencies)                     |
+| `lsp`       | —          | —                                                  | `painty::lsp`: Language Server Protocol diagnostic and code-action JSON (`no_std`, no dependencies)|
+| `sarif`     | —          | —                                                  | `painty::sarif`: SARIF 2.1.0 log and result JSON (`no_std`, no dependencies)                       |
 | `model`     | —          | —                                                  | reserved; unimplemented                                                                            |
 | `tokora`    | —          | `tokora`                                           | `painty::tokora`: an adapter from `tokora::diagnostic::Diagnose`                                   |
 
 `std` and `alloc` are independent tiers: `std` does not imply `alloc`, and `terminal` requires only
 `alloc` so both `terminal` and `svg` build on bare-metal `no_std` targets. Process environment
 detection (`CapturedEnvironment` and `Environment::from_process`) and `std::io::Write` adapters
-(`render_io`, `render_io_with`, `render_svg_io`, `render_svg_io_with`, `Html::render_io`) activate
-when `std` is enabled.
+(`render_io`, `render_io_with`, `render_svg_io`, `render_svg_io_with`, `Html::render_io`,
+`Github::write_io`, `Lsp::write_diagnostic_io`, `Lsp::write_code_actions_io`, `Sarif::write_result_io`,
+`Sarif::begin_io`) activate when `std` is enabled.
 
 `terminal` takes `unicode-width` for display width and `unicode-segmentation` for UAX #29 grapheme
 clusters, because owning a Unicode table means owning a class of alignment bug for no gain. Both are
@@ -354,18 +462,19 @@ pinned exactly, since the two releases carry the same Unicode data (18.0.0) that
 were surveyed against, so `terminal` constrains their versions in your dependency graph. `anstyle`
 writes the SGR escape sequences.
 
-`html` implies nothing at all: CI builds it for `thumbv6m-none-eabi`, so the renderer uses no `std`,
-no `alloc` and no heap. It orders a diagnostic's labels with selection scans over the caller's own
-byte offsets, which is `O(k²)` integer comparisons in the label count `k` against the terminal's
-`O(k log k)`, measured at 31 ms for a thousand labels.
+`html`, `github`, `lsp`, and `sarif` imply nothing at all: CI builds each for `thumbv6m-none-eabi`,
+so none uses `std`, `alloc`, or heap allocation. `html` orders a diagnostic's labels with selection
+scans over the caller's own byte offsets, which is `O(k²)` integer comparisons in the label count `k`
+against the terminal's `O(k log k)`.
 
 `svg` is the terminal render painted to a second surface, not a third renderer. The plan, the style,
 the elision and the geometry are the terminal's, so every style has an SVG and its rows are
 character for character the rows the terminal writes. It is an image of a terminal, a monospace
 grid, because SVG has no layout engine: each grapheme cluster is drawn at an absolute coordinate
 computed from the cell it was assigned, so no font metric enters the placement and a caret is under
-its glyph in any face. Roles become CSS classes with `painty::html`'s names, and the document
-carries a `<style>` element generated from the palette, so it stands alone while an outer stylesheet
+its glyph in any face. Roles become CSS classes with `painty::html`'s names (including
+`painty-syntax-*` for syntax highlighting), and the document carries a `<style>` element generated
+from the palette for the roles used in that image, so it stands alone while an outer stylesheet
 still overrides it.
 
 `tokora` is taken with `default-features = false`, so it stays `no_std`; `--features tokora` is one
@@ -393,6 +502,25 @@ So painty promises exact cell alignment on a grapheme-aware terminal, and declin
   source positions;
 - legacy per-codepoint cell counts, where a wcwidth-era terminal gives a ZWJ emoji sequence more
   cells than its cluster width.
+
+## Benchmarks
+
+A standalone comparison suite lives in `bench/` (kept outside the root workspace so benchmark
+dependencies never affect `painty`'s own dependency graph, MSRV, `no_std`, or packaging checks).
+It compares `painty` against `annotate-snippets` 0.12, `ariadne` 0.6, `codespan-reporting` 0.13,
+and `miette` 7.6 across five scenarios:
+
+1. `one_error` — a single multi-label diagnostic with help text;
+2. `thousand_in_file` — 1,000 diagnostics across a 1.7 MiB file (with and without `LineIndex`);
+3. `long_line` — an error near column 5,001 of a 10,000-byte single-line input;
+4. `notes_suggestion_related` — three notes, a structured suggestion, and two related diagnostics;
+5. `highlighted_row` — rendering a syntax-highlighted source row.
+
+Run the suite locally with:
+
+```sh
+cargo bench --manifest-path bench/Cargo.toml
+```
 
 ## Minimum supported Rust version
 

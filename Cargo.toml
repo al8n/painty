@@ -6,7 +6,7 @@ rust-version = "1.95"
 repository = "https://github.com/al8n/painty"
 homepage = "https://github.com/al8n/painty"
 documentation = "https://docs.rs/painty"
-description = "Renders a diagnostic and its source text to a terminal or HTML."
+description = "Renders a diagnostic and its source text to a terminal, HTML, SVG, or machine formats."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["diagnostics", "error", "renderer", "terminal", "no-std"]
@@ -16,7 +16,7 @@ categories = [
   "no-std",
   "text-processing",
 ]
-exclude = ["/.github/", "/ci/", "/.codecov.yml"]
+exclude = ["/.github/", "/ci/", "/.codecov.yml", "/bench/"]
 
 [features]
 default = []
@@ -133,6 +133,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
+
+[workspace]
+exclude = ["bench"]
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
