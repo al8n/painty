@@ -921,4 +921,47 @@ fn an_empty_run_past_from_advances_to_the_next_run() {
       "empty run should not emit a comment class in SVG:\n{svg}"
     );
   }
+
+  // An empty run landing inside a multi-byte UTF-8 character (`Span::empty(1)` inside 2-byte `é`
+  // of `"éx"`) must advance `from` to the next character boundary (`2`) before asking again.
+  struct AssertCharBoundary;
+
+  impl Highlight for AssertCharBoundary {
+    fn run(&self, line: Line<'_>, from: usize) -> Option<SyntaxRun> {
+      let rel = from - line.span().start();
+      assert!(
+        line.text().is_char_boundary(rel),
+        "Highlight::run asked mid-character at byte {from} (rel {rel})"
+      );
+      if from == 0 {
+        Some(SyntaxRun::new(Span::empty(1), Syntax::Comment))
+      } else if from < line.span().end() {
+        Some(SyntaxRun::new(Span::new(2, 3), Syntax::Keyword))
+      } else {
+        None
+      }
+    }
+  }
+
+  let mb_input = Input::new(Source::new("éx")).with_highlight(&AssertCharBoundary);
+  let mb_diag = Diagnostic::new(
+    "E001",
+    Severity::Error,
+    &msg,
+    Location::new(0, Span::new(2, 3)),
+  );
+  let mb_term = render_term(
+    &Terminal::plain().with_capability(ColorCapability::Ansi16),
+    &mb_diag,
+    &[mb_input],
+  );
+  assert!(
+    mb_term.contains("é\x1b[35mx\x1b[0m"),
+    "terminal failed to advance past mid-char empty run:\n{mb_term:?}"
+  );
+  let mb_html = render_html(&Html::new(), &mb_diag, &[mb_input]);
+  assert!(
+    mb_html.contains(r#"é<span class="painty-covered painty-primary"><span class="painty-syntax-keyword">x</span></span>"#),
+    "HTML failed to advance past mid-char empty run:\n{mb_html}"
+  );
 }
