@@ -163,7 +163,7 @@ jobs:
       - name: The declared feature set is the one the design fixed
         run: |
           set -euo pipefail
-          WANT='{"alloc": [], "default": [], "html": [], "model": [], "std": ["anstyle?/std"], "svg": ["terminal"], "terminal": ["alloc", "dep:anstyle", "dep:unicode-segmentation", "dep:unicode-width"], "tokora": ["dep:tokora"]}'
+          WANT='{"alloc": [], "default": [], "github": [], "html": [], "lsp": [], "model": [], "sarif": [], "std": ["anstyle?/std"], "svg": ["terminal"], "terminal": ["alloc", "dep:anstyle", "dep:unicode-segmentation", "dep:unicode-width"], "tokora": ["dep:tokora"]}'
           GOT="$(cargo metadata --no-deps --format-version 1 \
             | python3 -c 'import json,sys; p=[x for x in json.load(sys.stdin)["packages"] if x["name"]=="painty"][0]; print(json.dumps({k: sorted(v) for k, v in p["features"].items()}, sort_keys=True))')"
           echo "declared: $GOT"
@@ -252,8 +252,15 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack clippy -p painty --feature-powerset --all-targets -- -D warnings
-        run: cargo hack clippy -p painty --feature-powerset --all-targets -- -D warnings
+      - name: cargo hack clippy -p painty --feature-powerset --exclude-features github,lsp,sarif --all-targets -- -D warnings
+        run: cargo hack clippy -p painty --feature-powerset --exclude-features github,lsp,sarif --all-targets -- -D warnings
+      - name: cargo clippy machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo clippy -p painty --no-default-features --features "$features" --all-targets -- -D warnings
+          done
+          cargo clippy -p painty --all-features --all-targets -- -D warnings
 
   build:
     name: build
@@ -281,8 +288,15 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack build -p painty --feature-powerset
-        run: cargo hack build -p painty --feature-powerset
+      - name: cargo hack build -p painty --feature-powerset --exclude-features github,lsp,sarif
+        run: cargo hack build -p painty --feature-powerset --exclude-features github,lsp,sarif
+      - name: cargo build machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo build -p painty --no-default-features --features "$features"
+          done
+          cargo build -p painty --all-features
 
   test:
     name: test
@@ -310,8 +324,15 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install cargo-hack
         run: cargo install cargo-hack
-      - name: cargo hack test -p painty --feature-powerset
-        run: cargo hack test -p painty --feature-powerset
+      - name: cargo hack test -p painty --feature-powerset --exclude-features github,lsp,sarif
+        run: cargo hack test -p painty --feature-powerset --exclude-features github,lsp,sarif
+      - name: cargo test machine formats (alone, with std, together, all-features)
+        run: |
+          set -euo pipefail
+          for features in github lsp sarif github,std lsp,std sarif,std github,lsp,sarif; do
+            cargo test -p painty --no-default-features --features "$features"
+          done
+          cargo test -p painty --all-features
       # The profile users actually ship, which nothing above was running.
       #
       # `debug_assertions` is what separates the two, and this repository leans on it: overflow
@@ -371,10 +392,10 @@ jobs:
       # The optional `tokora` feature pulls `tokora` 0.14, whose own MSRV is Rust 1.100. An
       # optional dependency does not raise painty's own floor, so the MSRV leg leaves `tokora` out
       # and checks every other feature; `tokora` is built and tested on stable in the other jobs.
-      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,alloc,terminal,html,model,svg --all-targets
-        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,alloc,terminal,html,model,svg --all-targets
-      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features alloc,terminal,html,model,svg --all-targets
-        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features alloc,terminal,html,model,svg --all-targets
+      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,alloc,terminal,html,model,svg,github,lsp,sarif --all-targets
+        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features std,alloc,terminal,html,model,svg,github,lsp,sarif --all-targets
+      - name: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features alloc,terminal,html,model,svg,github,lsp,sarif --all-targets
+        run: cargo +${{ steps.msrv.outputs.version }} check -p painty --no-default-features --features alloc,terminal,html,model,svg,github,lsp,sarif --all-targets
 
   # ── Gate: no-std, on a bare-metal target ────────────────────────────────────
   #
@@ -421,6 +442,14 @@ jobs:
         run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features
       - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features html
         run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features html
+      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features github
+        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features github
+      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features lsp
+        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features lsp
+      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features sarif
+        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features sarif
+      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features github,lsp,sarif
+        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features github,lsp,sarif
       - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features model
         run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features model
       - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features html,model
@@ -441,19 +470,19 @@ jobs:
         run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features svg
       - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features alloc,html,model,tokora
         run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features alloc,html,model,tokora
-      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features terminal,svg,html,model,tokora
-        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features terminal,svg,html,model,tokora
+      - name: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features terminal,svg,html,model,github,lsp,sarif,tokora
+        run: cargo check -p painty --target thumbv6m-none-eabi --no-default-features --features terminal,svg,html,model,github,lsp,sarif,tokora
       # Compile-only reaches only the crate. These run the no-std tiers on the host, where the
       # harness may link `std` but the crate paths under test do not — which is where a `Vec` or a
       # `format!` that slipped into a test, rather than into the library, actually shows up.
       - name: cargo test -p painty --no-default-features
         run: cargo test -p painty --no-default-features
-      - name: cargo test -p painty --no-default-features --features html,model,tokora
-        run: cargo test -p painty --no-default-features --features html,model,tokora
+      - name: cargo test -p painty --no-default-features --features html,model,github,lsp,sarif,tokora
+        run: cargo test -p painty --no-default-features --features html,model,github,lsp,sarif,tokora
       - name: cargo test -p painty --no-default-features --features alloc
         run: cargo test -p painty --no-default-features --features alloc
-      - name: cargo test -p painty --no-default-features --features terminal,svg,html,model,tokora
-        run: cargo test -p painty --no-default-features --features terminal,svg,html,model,tokora
+      - name: cargo test -p painty --no-default-features --features terminal,svg,html,model,github,lsp,sarif,tokora
+        run: cargo test -p painty --no-default-features --features terminal,svg,html,model,github,lsp,sarif,tokora
 
   # ── Gate: the public numeric surface is the one that was decided ────────────
   #
@@ -542,7 +571,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for features in '' 'alloc' 'std' 'html' 'model' 'terminal' 'svg' 'alloc,html,model' 'std,html,model' 'alloc,terminal,svg,html,model' 'std,terminal,svg,html,model'; do
+          for features in '' 'alloc' 'std' 'html' 'github' 'lsp' 'sarif' 'github,lsp,sarif' 'std,github,lsp,sarif' 'model' 'terminal' 'svg' 'alloc,html,model,github,lsp,sarif' 'std,html,model,github,lsp,sarif' 'alloc,terminal,svg,html,model,github,lsp,sarif' 'std,terminal,svg,html,model,github,lsp,sarif'; do
             tree="$(cargo tree -p painty --no-default-features --features "$features" --edges normal --prefix none)"
             printf '%s\n' "--- features: '${features:-<none>}'" "$tree"
             if printf '%s' "$tree" | grep -q '^tokora '; then
