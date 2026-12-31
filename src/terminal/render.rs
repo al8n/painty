@@ -1646,14 +1646,14 @@ impl<P: Palette> Terminal<P> {
       Drawn::Blocks
     };
     let mut footer = match drawn {
-      Drawn::Blocks => FooterContext::AfterBlock,
-      Drawn::Nothing => FooterContext::AfterHeader,
+      Drawn::Blocks => FooterContext::Block,
+      Drawn::Nothing => FooterContext::Header,
     };
 
     for &note in diagnostic.notes() {
       style.note(&mut paint, gutter, FooterRow::from_note(note), footer)?;
-      if footer == FooterContext::AfterBlock {
-        footer = FooterContext::AfterNoteInFrame;
+      if footer == FooterContext::Block {
+        footer = FooterContext::NoteInFrame;
       }
     }
 
@@ -1662,8 +1662,8 @@ impl<P: Palette> Terminal<P> {
       && let Some(url) = diagnostic.url()
     {
       style.note(&mut paint, gutter, FooterRow::see(url), footer)?;
-      if footer == FooterContext::AfterBlock {
-        footer = FooterContext::AfterNoteInFrame;
+      if footer == FooterContext::Block {
+        footer = FooterContext::NoteInFrame;
       }
     }
 
@@ -1674,8 +1674,8 @@ impl<P: Palette> Terminal<P> {
         FooterRow::help(suggestion.message()),
         footer,
       )?;
-      if footer == FooterContext::AfterBlock {
-        footer = FooterContext::AfterNoteInFrame;
+      if footer == FooterContext::Block {
+        footer = FooterContext::NoteInFrame;
       }
 
       let edits = suggestion.edits();
@@ -1719,7 +1719,7 @@ impl<P: Palette> Terminal<P> {
         )?;
 
         style.close_block(&mut paint, gutter)?;
-        footer = FooterContext::AfterBlock;
+        footer = FooterContext::Block;
       }
     }
 

@@ -346,11 +346,11 @@ impl<'a> FooterRow<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FooterContext {
   /// No block has been drawn, so no render-level frame is open.
-  AfterHeader,
+  Header,
   /// A source block immediately preceded this row inside an open frame.
-  AfterBlock,
+  Block,
   /// Another footer row immediately preceded this row inside an open frame.
-  AfterNoteInFrame,
+  NoteInFrame,
 }
 
 /// What a style is told about the line a multi-line span opens on.
