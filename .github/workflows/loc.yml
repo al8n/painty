@@ -8,7 +8,6 @@ on:
     # wrong branch fails by absence — the gist simply stops refreshing and nothing says so.
     branches:
       - main
-      - dev
     # This `paths-ignore` list is deliberately NOT the one the other three carry. This workflow
     # counts lines of Rust, so markdown genuinely cannot change its result, whereas in `ci.yml` a
     # blanket `**.md` would suppress the `docs` job — and the README is that crate's rustdoc front
