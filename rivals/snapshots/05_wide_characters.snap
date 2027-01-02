@@ -1,0 +1,76 @@
+=== painty ===
+error[R0005]: type mismatch after non-ASCII text
+ --> unicode.lang:3:29
+  |
+1 | let label = "日本語"; let tag = "ok";
+  |              ------ three wide ideographs
+  |                                 ---- after wide ideographs
+2 | let name = "café"; let id = 42;
+  |                             -- after combining accent
+3 | let icon = "👩‍🔬"; let end = 7;
+  |                            ^ after ZWJ emoji
+  |
+
+=== ariadne ===
+[R0005] Error: type mismatch after non-ASCII text
+   ╭─[ unicode.lang:3:29 ]
+   │
+ 3 │ let icon = "👩‍🔬"; let end = 7;
+   │                              ┬  
+   │                              ╰── after ZWJ emoji
+   │
+   ├─[ unicode.lang:3:29 ]
+   │
+ 1 │ let label = "日本語"; let tag = "ok";
+   │              ──┬───             ──┬─  
+   │                ╰────────────────────── three wide ideographs
+   │                                   │   
+   │                                   ╰─── after wide ideographs
+ 2 │ let name = "café"; let id = 42;
+   │                             ─┬  
+   │                              ╰── after combining accent
+───╯
+
+=== miette ===
+R0005
+
+  × type mismatch after non-ASCII text
+   ╭─[unicode.lang:3:37]
+ 1 │ let label = "日本語"; let tag = "ok";
+   ·              ───┬──             ──┬─
+   ·                 │                 ╰── after wide ideographs
+   ·                 ╰── three wide ideographs
+ 2 │ let name = "café"; let id = 42;
+   ·                             ─┬
+   ·                              ╰── after combining accent
+ 3 │ let icon = "👩‍🔬"; let end = 7;
+   ·                              ┬
+   ·                              ╰── after ZWJ emoji
+   ╰────
+
+=== codespan-reporting ===
+error[R0005]: type mismatch after non-ASCII text
+  ┌─ unicode.lang:3:29
+  │
+1 │ let label = "日本語"; let tag = "ok";
+  │              ------             ---- after wide ideographs
+  │              │                   
+  │              three wide ideographs
+2 │ let name = "café"; let id = 42;
+  │                             -- after combining accent
+3 │ let icon = "👩‍🔬"; let end = 7;
+  │                              ^ after ZWJ emoji
+
+
+=== annotate-snippets ===
+error[R0005]: type mismatch after non-ASCII text
+ --> unicode.lang:3:29
+  |
+1 | let label = "日本語"; let tag = "ok";
+  |              ------             ---- after wide ideographs
+  |              |
+  |              three wide ideographs
+2 | let name = "café"; let id = 42;
+  |                             -- after combining accent
+3 | let icon = "👩🔬"; let end = 7;
+  |                              ^ after ZWJ emoji

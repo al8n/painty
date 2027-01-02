@@ -1,0 +1,38 @@
+=== painty ===
+error[R0007]: unexpected end of input
+ --> empty.lang:1:1
+  |
+1 | 
+  | ^ expected at least one declaration
+  |
+
+=== ariadne ===
+[R0007] Error: unexpected end of input
+   ╭─[ empty.lang:1:1 ]
+   │
+ 1 │ 
+   │ │ 
+   │ ╰─ expected at least one declaration
+───╯
+
+=== miette ===
+R0007
+
+  × unexpected end of input
+   ╭─[empty.lang:1:1]
+   ╰────
+
+=== codespan-reporting ===
+error[R0007]: unexpected end of input
+  ┌─ empty.lang:1:1
+  │
+1 │ 
+  │ ^ expected at least one declaration
+
+
+=== annotate-snippets ===
+error[R0007]: unexpected end of input
+ --> empty.lang:1:1
+  |
+1 |
+  | ^ expected at least one declaration

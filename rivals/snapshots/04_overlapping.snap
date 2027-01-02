@@ -1,0 +1,95 @@
+=== painty ===
+error[R0004]: overlapping spans conflict
+ --> overlap.lang:2:9
+  |
+1 |    let sum = alpha + beta + gamma;
+  |              ------------ left pair uses `beta`
+  |                      ------------ right pair overlaps `beta`
+2 |    let a = read(buf);
+  |  __________^
+3 | |  let b = edit(buf);
+  | | _________-
+4 | || close(a);
+  | |_________^ first borrow active here
+5 |  | close(b);
+  |  |________- second borrow overlaps first
+  |
+
+=== ariadne ===
+[R0004] Error: overlapping spans conflict
+   ╭─[ overlap.lang:2:9 ]
+   │
+ 2 │ ╭─▶ let a = read(buf);
+   ┆ ┆   
+ 4 │ ├─▶ close(a);
+   │ │               
+   │ ╰─────────────── first borrow active here
+   │
+   ├─[ overlap.lang:2:9 ]
+   │
+ 1 │     let sum = alpha + beta + gamma;
+   │               ──────┬───────┬─────  
+   │                     ╰─────────────── left pair uses `beta`
+   │                             │       
+   │                             ╰─────── right pair overlaps `beta`
+   │ 
+ 3 │ ╭─▶ let b = edit(buf);
+   ┆ ┆   
+ 5 │ ├─▶ close(b);
+   │ │               
+   │ ╰─────────────── second borrow overlaps first
+───╯
+
+=== miette ===
+R0004
+
+  × overlapping spans conflict
+   ╭─[overlap.lang:2:9]
+ 1 │      let sum = alpha + beta + gamma;
+   ·                ──────┬─────────┬───
+   ·                      │         ╰── right pair overlaps `beta`
+   ·                      ╰── left pair uses `beta`
+ 2 │ ╭──▶ let a = read(buf);
+ 3 │ │╭─▶ let b = edit(buf);
+ 4 │ ├──▶ close(a);
+   · ╰───── first borrow active here
+ 5 │ ├──▶ close(b);
+   · ╰───── second borrow overlaps first
+   ╰────
+
+=== codespan-reporting ===
+error[R0004]: overlapping spans conflict
+  ┌─ overlap.lang:2:9
+  │    
+1 │     let sum = alpha + beta + gamma;
+  │               --------------------
+  │               │       │
+  │               │       right pair overlaps `beta`
+  │               left pair uses `beta`
+2 │     let a = read(buf);
+  │ ╭───────────^
+3 │ │   let b = edit(buf);
+  │ │ ╭─────────'
+4 │ │ │ close(a);
+  │ ╰─│────────^ first borrow active here
+5 │   │ close(b);
+  │   ╰────────' second borrow overlaps first
+
+
+=== annotate-snippets ===
+error[R0004]: overlapping spans conflict
+ --> overlap.lang:2:9
+  |
+1 |    let sum = alpha + beta + gamma;
+  |              --------------------
+  |              |       |
+  |              |       right pair overlaps `beta`
+  |              left pair uses `beta`
+2 |    let a = read(buf);
+  |  __________^
+3 | |  let b = edit(buf);
+  | | _________-
+4 | || close(a);
+  | ||________^ first borrow active here
+5 |  | close(b);
+  |  |________- second borrow overlaps first

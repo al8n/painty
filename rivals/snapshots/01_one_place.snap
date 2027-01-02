@@ -1,0 +1,43 @@
+=== painty ===
+error[R0001]: expected integer, found string
+ --> connect.lang:2:17
+  |
+2 |   let retries = "three";
+  |                 ^^^^^^^ expected `u32`
+  |
+
+=== ariadne ===
+[R0001] Error: expected integer, found string
+   ╭─[ connect.lang:2:17 ]
+   │
+ 2 │   let retries = "three";
+   │                 ───┬───  
+   │                    ╰───── expected `u32`
+───╯
+
+=== miette ===
+R0001
+
+  × expected integer, found string
+   ╭─[connect.lang:2:17]
+ 1 │ fn connect(host: &str, port: u16) -> Result<(), Error> {
+ 2 │   let retries = "three";
+   ·                 ───┬───
+   ·                    ╰── expected `u32`
+ 3 │   dial(host, port, retries)
+   ╰────
+
+=== codespan-reporting ===
+error[R0001]: expected integer, found string
+  ┌─ connect.lang:2:17
+  │
+2 │   let retries = "three";
+  │                 ^^^^^^^ expected `u32`
+
+
+=== annotate-snippets ===
+error[R0001]: expected integer, found string
+ --> connect.lang:2:17
+  |
+2 |   let retries = "three";
+  |                 ^^^^^^^ expected `u32`

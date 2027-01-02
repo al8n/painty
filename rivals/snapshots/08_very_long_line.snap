@@ -1,0 +1,41 @@
+=== painty ===
+error[R0008]: invalid token in JSON object
+ --> minified.json:1:187
+  |
+1 | …pi":16,"rho":17,"sigma":18,"bad_key":oops,"tau":19,"upsilon":20,"phi":21,"chi"…
+  |                                       ^^^^ expected a JSON value
+  |
+
+=== ariadne ===
+[R0008] Error: invalid token in JSON object
+   ╭─[ minified.json:1:187 ]
+   │
+ 1 │ {"alpha":1,"beta":2,"gamma":3,"delta":4,"epsilon":5,"zeta":6,"eta":7,"theta":8,"iota":9,"kappa":10,"lambda":11,"mu":12,"nu":13,"xi":14,"omicron":15,"pi":16,"rho":17,"sigma":18,"bad_key":oops,"tau":19,"upsilon":20,"phi":21,"chi":22,"psi":23,"omega":24,"aleph":25,"beth":26,"gimel":27,"daleth":28,"he":29,"waw":30,"zayin":31}
+   │                                                                                                                                                                                           ──┬─  
+   │                                                                                                                                                                                             ╰─── expected a JSON value
+───╯
+
+=== miette ===
+R0008
+
+  × invalid token in JSON object
+   ╭─[minified.json:1:187]
+ 1 │ {"alpha":1,"beta":2,"gamma":3,"delta":4,"epsilon":5,"zeta":6,"eta":7,"theta":8,"iota":9,"kappa":10,"lambda":11,"mu":12,"nu":13,"xi":14,"omicron":15,"pi":16,"rho":17,"sigma":18,"bad_key":oops,"tau":19,"upsilon":20,"phi":21,"chi":22,"psi":23,"omega":24,"aleph":25,"beth":26,"gimel":27,"daleth":28,"he":29,"waw":30,"zayin":31}
+   ·                                                                                                                                                                                           ──┬─
+   ·                                                                                                                                                                                             ╰── expected a JSON value
+   ╰────
+
+=== codespan-reporting ===
+error[R0008]: invalid token in JSON object
+  ┌─ minified.json:1:187
+  │
+1 │ {"alpha":1,"beta":2,"gamma":3,"delta":4,"epsilon":5,"zeta":6,"eta":7,"theta":8,"iota":9,"kappa":10,"lambda":11,"mu":12,"nu":13,"xi":14,"omicron":15,"pi":16,"rho":17,"sigma":18,"bad_key":oops,"tau":19,"upsilon":20,"phi":21,"chi":22,"psi":23,"omega":24,"aleph":25,"beth":26,"gimel":27,"daleth":28,"he":29,"waw":30,"zayin":31}
+  │                                                                                                                                                                                           ^^^^ expected a JSON value
+
+
+=== annotate-snippets ===
+error[R0008]: invalid token in JSON object
+ --> minified.json:1:187
+  |
+1 | ...,"sigma":18,"bad_key":oops,"tau":19,"upsilon":20,"phi":21,"chi":22,"ps...
+  |                          ^^^^ expected a JSON value
