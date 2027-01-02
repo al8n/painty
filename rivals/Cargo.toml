@@ -1,0 +1,17 @@
+[package]
+name = "painty-rivals"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Side-by-side plain-text snapshot comparison of painty against ariadne, miette, codespan-reporting, and annotate-snippets."
+
+[dependencies]
+annotate-snippets = "0.12"
+ariadne = { version = "0.6", default-features = false }
+codespan-reporting = "0.13"
+miette = { version = "7.6", default-features = false, features = ["fancy-no-syscall"] }
+painty = { path = "..", default-features = false, features = ["std", "terminal"] }
+
+[lints]
+workspace = true

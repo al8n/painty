@@ -16,7 +16,7 @@ categories = [
   "no-std",
   "text-processing",
 ]
-exclude = ["/.github/", "/ci/", "/.codecov.yml", "/bench/"]
+exclude = ["/.github/", "/ci/", "/.codecov.yml", "/bench/", "/rivals/"]
 
 [features]
 default = []
@@ -135,6 +135,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [workspace]
+members = [".", "rivals"]
+default-members = ["."]
 exclude = ["bench"]
 
 [workspace.lints.rust]
