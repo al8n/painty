@@ -1,0 +1,56 @@
+=== painty ===
+error[R0006]: unknown identifier after tab-aligned column
+ --> tabs.lang:2:8
+  |
+1 |     let a   = value;
+  |               ----- after 3-space tab stop
+2 |     key = other;
+  |           ^^^^^ after 1-space tab stop
+  |
+
+=== ariadne ===
+[R0006] Error: unknown identifier after tab-aligned column
+   ╭─[ tabs.lang:2:8 ]
+   │
+ 2 │     key    = other;
+   │              ──┬──  
+   │                ╰──── after 1-space tab stop
+   │
+   ├─[ tabs.lang:2:8 ]
+   │
+ 1 │     let a  = value;
+   │              ──┬──  
+   │                ╰──── after 3-space tab stop
+───╯
+
+=== miette ===
+R0006
+
+  × unknown identifier after tab-aligned column
+   ╭─[tabs.lang:2:8]
+ 1 │     let a   = value;
+   ·               ──┬──
+   ·                 ╰── after 3-space tab stop
+ 2 │     key = other;
+   ·           ──┬──
+   ·             ╰── after 1-space tab stop
+   ╰────
+
+=== codespan-reporting ===
+error[R0006]: unknown identifier after tab-aligned column
+  ┌─ tabs.lang:2:8
+  │
+1 │     let a   = value;
+  │               ----- after 3-space tab stop
+2 │     key = other;
+  │           ^^^^^ after 1-space tab stop
+
+
+=== annotate-snippets ===
+error[R0006]: unknown identifier after tab-aligned column
+ --> tabs.lang:2:8
+  |
+1 |     let a    = value;
+  |                ----- after 3-space tab stop
+2 |     key    = other;
+  |              ^^^^^ after 1-space tab stop

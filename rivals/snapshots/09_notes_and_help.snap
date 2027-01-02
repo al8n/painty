@@ -1,0 +1,63 @@
+=== painty ===
+error[R0009]: unchecked integer division
+ --> divide.lang:2:3
+  |
+2 |   a / b
+  |   ^^^^^ divisor may be zero
+  |
+  = note: unsigned division traps when the divisor is zero
+  = note: parameter `b` is not constrained before this expression
+  = help: guard with `if b == 0` or call `a.checked_div(b)`
+
+=== ariadne ===
+[R0009] Error: unchecked integer division
+   ╭─[ divide.lang:2:3 ]
+   │
+ 2 │   a / b
+   │   ──┬──  
+   │     ╰──── divisor may be zero
+   │ 
+   │ Help: guard with `if b == 0` or call `a.checked_div(b)`
+   │ 
+   │ Note 1: unsigned division traps when the divisor is zero
+   │ 
+   │ Note 2: parameter `b` is not constrained before this expression
+───╯
+
+=== miette ===
+R0009
+
+  × unchecked integer division
+   ╭─[divide.lang:2:3]
+ 1 │ fn divide(a: u32, b: u32) -> u32 {
+ 2 │   a / b
+   ·   ──┬──
+   ·     ╰── divisor may be zero
+ 3 │ }
+   ╰────
+  help: note: unsigned division traps when the divisor is zero
+        note: parameter `b` is not constrained before this expression
+        guard with `if b == 0` or call `a.checked_div(b)`
+
+=== codespan-reporting ===
+error[R0009]: unchecked integer division
+  ┌─ divide.lang:2:3
+  │
+2 │   a / b
+  │   ^^^^^ divisor may be zero
+  │
+  = note: unsigned division traps when the divisor is zero
+  = note: parameter `b` is not constrained before this expression
+  = help: guard with `if b == 0` or call `a.checked_div(b)`
+
+
+=== annotate-snippets ===
+error[R0009]: unchecked integer division
+ --> divide.lang:2:3
+  |
+2 |   a / b
+  |   ^^^^^ divisor may be zero
+  |
+  = note: unsigned division traps when the divisor is zero
+  = note: parameter `b` is not constrained before this expression
+  = help: guard with `if b == 0` or call `a.checked_div(b)`

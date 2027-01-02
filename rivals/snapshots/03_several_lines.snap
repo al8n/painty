@@ -1,0 +1,82 @@
+=== painty ===
+error[R0003]: branches return incompatible types
+ --> branch.lang:2:13
+  |
+2 |   let value = if ready {
+  |  _____________^
+3 | |   fetch(primary)
+  | |   -------------- this branch returns integer
+4 | | } else {
+5 | |   fetch(backup)
+  | |   ------------- this branch returns text
+6 | | };
+  | |_^ conditional spans five lines
+  |
+
+=== ariadne ===
+[R0003] Error: branches return incompatible types
+   ╭─[ branch.lang:2:13 ]
+   │
+ 2 │ ╭─▶ let value = if ready {
+   ┆ ┆   
+ 6 │ ├─▶ };
+   │ │        
+   │ ╰──────── conditional spans five lines
+   │
+   ├─[ branch.lang:2:13 ]
+   │
+ 3 │   fetch(primary)
+   │   ───────┬──────  
+   │          ╰──────── this branch returns integer
+   │ 
+ 5 │   fetch(backup)
+   │   ──────┬──────  
+   │         ╰──────── this branch returns text
+───╯
+
+=== miette ===
+R0003
+
+  × branches return incompatible types
+   ╭─[branch.lang:2:13]
+ 1 │     let header = "ok";
+ 2 │ ╭─▶ let value = if ready {
+ 3 │ │     fetch(primary)
+   · │     ───────┬──────
+   · │            ╰── this branch returns integer
+ 4 │ │   } else {
+ 5 │ │     fetch(backup)
+   · │     ──────┬──────
+   · │           ╰── this branch returns text
+ 6 │ ├─▶ };
+   · ╰──── conditional spans five lines
+   ╰────
+
+=== codespan-reporting ===
+error[R0003]: branches return incompatible types
+  ┌─ branch.lang:2:13
+  │  
+2 │   let value = if ready {
+  │ ╭─────────────^
+3 │ │   fetch(primary)
+  │ │   -------------- this branch returns integer
+4 │ │ } else {
+5 │ │   fetch(backup)
+  │ │   ------------- this branch returns text
+6 │ │ };
+  │ ╰─^ conditional spans five lines
+
+
+=== annotate-snippets ===
+error[R0003]: branches return incompatible types
+ --> branch.lang:2:13
+  |
+2 |   let value = if ready {
+  |  _____________^
+3 | |   fetch(primary)
+  | |   -------------- this branch returns integer
+4 | | } else {
+5 | |   fetch(backup)
+  | |   ------------- this branch returns text
+6 | | };
+  | |_^ conditional spans five lines

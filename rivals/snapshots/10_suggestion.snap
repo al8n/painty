@@ -1,0 +1,59 @@
+=== painty ===
+error[R0010]: expected `&str`, found `String`
+ --> borrow.lang:2:20
+  |
+2 |   let view: &str = owner;
+  |                    ^^^^^ expected `&str`
+  |
+  = help: borrow the string as a slice
+ --> borrow.lang:2:20
+  |
+2 -   let view: &str = owner;
+2 +   let view: &str = owner.as_str();
+  |
+
+=== ariadne ===
+[R0010] Error: expected `&str`, found `String`
+   ╭─[ borrow.lang:2:20 ]
+   │
+ 2 │   let view: &str = owner;
+   │                    ──┬──  
+   │                      ╰──── expected `&str`
+   │ 
+   │ Help: borrow the string as a slice: replace `owner` with `owner.as_str()`
+───╯
+
+=== miette ===
+R0010
+
+  × expected `&str`, found `String`
+   ╭─[borrow.lang:2:20]
+ 1 │ fn show(owner: String) -> usize {
+ 2 │   let view: &str = owner;
+   ·                    ──┬──
+   ·                      ╰── expected `&str`
+ 3 │   view.len()
+   ╰────
+  help: borrow the string as a slice: replace `owner` with `owner.as_str()`
+
+=== codespan-reporting ===
+error[R0010]: expected `&str`, found `String`
+  ┌─ borrow.lang:2:20
+  │
+2 │   let view: &str = owner;
+  │                    ^^^^^ expected `&str`
+  │
+  = help: borrow the string as a slice: replace `owner` with `owner.as_str()`
+
+
+=== annotate-snippets ===
+error[R0010]: expected `&str`, found `String`
+ --> borrow.lang:2:20
+  |
+2 |   let view: &str = owner;
+  |                    ^^^^^ expected `&str`
+  |
+help: borrow the string as a slice
+  |
+2 |   let view: &str = owner.as_str();
+  |                         +++++++++

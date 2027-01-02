@@ -1,0 +1,55 @@
+=== painty ===
+error[R0002]: mismatched argument types in call
+ --> math.lang:1:29
+  |
+1 | let sum = add(count, limit, scale);
+  |                             ^^^^^ expected integer, found boolean
+  |               ----- first integer argument
+  |                      ----- second integer argument
+  |
+
+=== ariadne ===
+[R0002] Error: mismatched argument types in call
+   ╭─[ math.lang:1:29 ]
+   │
+ 1 │ let sum = add(count, limit, scale);
+   │               ──┬──  ──┬──  ──┬──  
+   │                 ╰────────────────── first integer argument
+   │                        │      │    
+   │                        ╰─────────── second integer argument
+   │                               │    
+   │                               ╰──── expected integer, found boolean
+───╯
+
+=== miette ===
+R0002
+
+  × mismatched argument types in call
+   ╭─[math.lang:1:29]
+ 1 │ let sum = add(count, limit, scale);
+   ·               ──┬──  ──┬──  ──┬──
+   ·                 │      │      ╰── expected integer, found boolean
+   ·                 │      ╰── second integer argument
+   ·                 ╰── first integer argument
+   ╰────
+
+=== codespan-reporting ===
+error[R0002]: mismatched argument types in call
+  ┌─ math.lang:1:29
+  │
+1 │ let sum = add(count, limit, scale);
+  │               -----  -----  ^^^^^ expected integer, found boolean
+  │               │      │       
+  │               │      second integer argument
+  │               first integer argument
+
+
+=== annotate-snippets ===
+error[R0002]: mismatched argument types in call
+ --> math.lang:1:29
+  |
+1 | let sum = add(count, limit, scale);
+  |               -----  -----  ^^^^^ expected integer, found boolean
+  |               |      |
+  |               |      second integer argument
+  |               first integer argument
